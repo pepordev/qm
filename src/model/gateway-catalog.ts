@@ -1,7 +1,8 @@
 import { isEmbeddingModel, type EmbeddingModel } from "./model-overlay.ts";
-import type { ModelGatewayTransportConfig } from "./provider-endpoints.ts";
+import { gatewayRoot, type ModelGatewayTransportConfig } from "./provider-endpoints.ts";
 import { GATEWAY_MODEL_PREFIX, GATEWAY_PROVIDER, setGatewayModels, type GatewayModel } from "./gateway-models.ts";
 import { modelOfferedInWebui, selectableBaseModels } from "./pi-models.ts";
+import { readBoundedText } from "../util/bytes.ts";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_MODELS = 1_000;
@@ -73,7 +74,7 @@ function parseModel(value: unknown, allowed: Set<string>, baseUrl: string): Gate
     name: info.model_group,
     provider: GATEWAY_PROVIDER,
     api,
-    baseUrl: anthropic ? baseUrl.replace(/\/v1$/, "") : baseUrl,
+    baseUrl: anthropic ? gatewayRoot(baseUrl) : baseUrl,
     reasoning: (anthropic || openai) && info.supports_reasoning === true,
     input: info.supports_vision === true ? ["text", "image"] : ["text"],
     contextWindow,
@@ -115,25 +116,7 @@ async function readCatalog(
   });
   if (!response.ok)
     throw Object.assign(new Error(`Gateway catalog returned HTTP ${response.status}`), { status: response.status });
-  if (!response.body || Number(response.headers.get("content-length")) > MAX_BYTES)
-    throw new Error("Gateway catalog exceeds size limit");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let body = "";
-  try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > MAX_BYTES) throw new Error("Gateway catalog exceeds size limit");
-      body += decoder.decode(chunk.value, { stream: true });
-    }
-    body += decoder.decode();
-  } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
+  const body = await readBoundedText(response, MAX_BYTES, () => new Error("Gateway catalog exceeds size limit"));
   const data = record(JSON.parse(body))?.data;
   if (!Array.isArray(data) || data.length > MAX_MODELS) throw new Error("Invalid gateway catalog");
   return data;
@@ -144,7 +127,7 @@ export function createGatewayCatalog(
   fetcher: typeof fetch = fetch,
   now: () => number = Date.now,
 ) {
-  const root = config.url.replace(/\/v1$/, "");
+  const root = gatewayRoot(config.url);
   const baseUrl = `${root}/v1`;
   let routes: Readonly<Record<string, string>> = { ...config.models };
   let discovered = false;

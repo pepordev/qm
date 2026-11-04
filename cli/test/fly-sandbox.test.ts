@@ -42,8 +42,8 @@ test("a fly config's sandbox block rewrites the core fly.toml [env] (app, image,
     "secretEnv value/name must not be written to the toml",
   );
 
-  const admin = derivedTomlFor(cfg, "admin", repoRoot);
-  assert.doesNotMatch(admin, /FLY_RESIDENT_ENV_TZ/);
+  const webUi = derivedTomlFor(cfg, "web-ui", repoRoot);
+  assert.doesNotMatch(webUi, /FLY_RESIDENT_ENV_TZ/);
 });
 
 test("the fly target routes security screen proxy configuration only to core", () => {
@@ -70,7 +70,7 @@ test("the fly target routes security screen proxy configuration only to core", (
     },
   );
   assert.deepEqual(
-    Object.keys(generatedEnv(derivedTomlFor(screened, "admin", repoRoot))).filter((name) =>
+    Object.keys(generatedEnv(derivedTomlFor(screened, "web-ui", repoRoot))).filter((name) =>
       name.startsWith("SECURITY_SCREEN_"),
     ),
     [],
@@ -266,7 +266,7 @@ test("fly secrets push stages a dual-role secret under BOTH names on the core ap
     services: ["core", "slack"],
     plugins: [{ name: "signer", image: "ghcr.io/acme/signer:1", coreAccess: false }],
     skills: [],
-    env: { core: { HARNESS: "pi" } },
+    env: {},
     imageOverrides: {},
     sandbox: { app: "acme-sb", secretEnv: ["ANTHROPIC_API_KEY", "COMPANY_TOKEN"] },
   };

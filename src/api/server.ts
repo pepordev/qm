@@ -78,6 +78,13 @@ function capabilityFromHeaders(req: IncomingMessage): string | null {
   return typeof h === "string" && h ? h : null;
 }
 
+function bearerFromHeaders(req: IncomingMessage): string | null {
+  const apiKey = req.headers["x-api-key"];
+  if (typeof apiKey === "string" && apiKey) return apiKey;
+  const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+  return bearer?.[1] ?? null;
+}
+
 interface GateResult {
   body: unknown;
   capability: CapabilityClaims | null;
@@ -110,9 +117,10 @@ async function verifyCapability(
   { app, deps, secret }: Wiring,
   method: string,
   pathname: string,
-  requiredAud: string | null,
+  required: { aud: string; bearer?: true } | null,
 ): Promise<CapabilityClaims | null> {
-  const capToken = capabilityFromHeaders(req);
+  const requiredAud = required?.aud ?? null;
+  const capToken = capabilityFromHeaders(req) ?? (required?.bearer ? bearerFromHeaders(req) : null);
   if (!capToken) {
     sendJson(res, 401, { error: "unauthorized", message: `${requiredAud} capability token required` });
     return null;
@@ -195,13 +203,14 @@ async function gate(
   const routeAuth = route?.auth;
   const { deps, secret, auth, requirePortalIdentity, allowUnsignedSourceAuth } = wiring;
   const isPublicRoute = routeAuth === "public";
-  const requiredAud = typeof routeAuth === "object" ? routeAuth.aud : null;
+  const requiredAuth = typeof routeAuth === "object" ? routeAuth : null;
+  const requiredAud = requiredAuth?.aud ?? null;
   let capability: CapabilityClaims | null = null;
   const capToken = capabilityFromHeaders(req);
   if (isPublicRoute) {
     void isPublicRoute;
   } else if (requiredAud || capToken) {
-    capability = await verifyCapability(req, res, wiring, method, pathname, requiredAud);
+    capability = await verifyCapability(req, res, wiring, method, pathname, requiredAuth);
     if (!capability) return null;
     if (routeAuth === "either") {
       if (capability.aud !== undefined && capability.aud !== CONTROL_PLANE_AUD) {
@@ -260,14 +269,14 @@ async function gate(
     const token = Array.isArray(rawToken) ? rawToken[0] : rawToken;
     actor = token && psecret ? await verifyPortalIdentity(token, psecret, Date.now()) : null;
     if (actor && deps.identity) {
-      await deps.identity.refresh(Boolean(actor.authenticatedAs));
-      if (
-        deps.identity.classify(actor.p).type !== "internal" ||
-        (actor.authenticatedAs &&
-          (deps.identity.classify(actor.authenticatedAs).type !== "internal" ||
-            !samePerson(actor.authenticatedAs, actor.imp ?? actor.p)))
-      )
-        actor = null;
+      const identity = deps.identity;
+      const verified = ({ p, imp, authenticatedAs }: PortalIdentity) =>
+        identity.classify(p).type === "internal" &&
+        (!authenticatedAs ||
+          (identity.classify(authenticatedAs).type === "internal" && samePerson(authenticatedAs, imp ?? p)));
+      await identity.refresh();
+      if (!verified(actor) && actor.authenticatedAs) await identity.refresh(true);
+      if (!verified(actor)) actor = null;
     }
     if (actor)
       actor = { ...actor, p: canonicalPerson(actor.p), ...(actor.imp ? { imp: canonicalPerson(actor.imp) } : {}) };
@@ -470,12 +479,11 @@ type ServerOptions = Omit<ServerDeps, "control">;
 
 function buildServer(app: App, deps: ServerOptions, allowUnsignedSourceAuth: boolean): Server {
   const requirePortalIdentity = Boolean(deps.requireSignedPortalIdentity || deps.production);
-  const auth = deps.signingSecret
-    ? createSourceAuth({
-        signingSecret: deps.signingSecret,
-        ...(deps.replayDedupe ? { dedupe: deps.replayDedupe } : {}),
-      })
-    : null;
+  if (deps.signingSecret && !deps.replayDedupe) throw new Error("source auth requires a replay dedupe store");
+  const auth =
+    deps.signingSecret && deps.replayDedupe
+      ? createSourceAuth({ signingSecret: deps.signingSecret, dedupe: deps.replayDedupe })
+      : null;
   const wiring: Wiring = {
     app,
     deps: { ...deps, control: createControlService(app, deps.scheduler, deps.admin) },
@@ -498,7 +506,7 @@ function buildServer(app: App, deps: ServerOptions, allowUnsignedSourceAuth: boo
   server.maxConnections = 1024;
 
   async function front(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    armBodyDeadline(req, 30_000);
+    armBodyDeadline(req, deps.requestBodyDeadlineMs ?? 30_000);
     const base = baseCtx(req, res, wiring);
     if (await proxyDeploymentSubdomain(base)) {
       nameRequest(base.method, "/deployment-proxy/*");
@@ -513,7 +521,7 @@ function buildServer(app: App, deps: ServerOptions, allowUnsignedSourceAuth: boo
       if ("path" in raw.route) nameRequest(base.method, raw.route.path);
       const routeAuth = raw.route.auth;
       if (typeof routeAuth === "object") {
-        base.capability = await verifyCapability(req, res, wiring, base.method, base.pathname, routeAuth.aud);
+        base.capability = await verifyCapability(req, res, wiring, base.method, base.pathname, routeAuth);
         if (!base.capability) return void req.resume();
       }
       await run(raw.route, raw.params, base);

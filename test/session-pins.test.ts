@@ -9,6 +9,8 @@ import { createServer } from "../src/api/server.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, CONTROL_PLANE_AUD } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SECRET = "session-pins-secret-value!".repeat(2);
 
@@ -48,7 +50,11 @@ describe("conversation pins self-API", async () => {
 
   before(async () => {
     built = buildApp(testConfig({ signingSecret: SECRET }));
-    server = createServer(built.app, { signingSecret: SECRET, sessions: built.sessions });
+    server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+      sessions: built.sessions,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
     sessionId = (await built.app.turn(dm("U1", "remember the launch date is Sept 4", THREAD))).sessionId!;
@@ -84,8 +90,8 @@ describe("conversation pins self-API", async () => {
 
   it("pins a transcript entry by seq with a preview", async () => {
     const token = await capFor("U1", THREAD);
-    const entries = await built.sessions.getEntries(sessionId);
-    const userEntry = entries.find((e) => e.type === "user");
+    const items = await built.sessions.getItems(sessionId);
+    const userEntry = items.find((e) => e.kind === "UserMessage");
     assert.ok(userEntry, "session has a user entry");
     const res = await call("POST", "/v1/pins", { seq: userEntry!.seq }, token);
     assert.equal(res.status, 200);

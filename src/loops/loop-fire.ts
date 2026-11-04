@@ -1,22 +1,18 @@
 import { WorkAdmissionClosed, type AdmittedWork } from "../util/admitted-work.ts";
-import {
-  renderSourceInboxTask,
-  renderInboxSyncTask,
-  isReplyLoop,
-  applyReplyResolution,
-  REPLY_DECISION,
-} from "./inbox-loop.ts";
+import { renderSourceInboxTask, isReplyLoop, applyReplyResolution, REPLY_DECISION } from "./inbox-loop.ts";
 import { cronTriggerAuthority } from "../cron/authority.ts";
 import { MAX_SCREEN_CHARS } from "../security/security-posture.ts";
 import type { CronStore } from "../cron/cron-store.ts";
 import { boundLoopCron } from "./authority.ts";
 import { samePerson } from "../directory/person.ts";
-import type { Loop, LoopItem, LoopOutput, TurnRequest, TurnResult } from "../types.ts";
+import type { TurnRequest, TurnResult } from "../types.ts";
+import type { Loop, LoopItem, LoopOutput } from "./types.ts";
 import { destinationVisible, runTrigger, type TriggerDeps, type TriggerOutcome } from "../triggers/run-trigger.ts";
 import { reachEnqueue } from "../reach/reach.ts";
 import { hashId } from "../util/crypto.ts";
 import { fencedCodeBlocks, type FencedCodeBlock } from "../util/markdown.ts";
 import { errMessage } from "../util/errors.ts";
+import { promptText } from "../util/text.ts";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
 import { isRunnable, type LoopStore } from "./loop-store.ts";
 import type { LoopItemLedger } from "./item-ledger.ts";
@@ -78,7 +74,7 @@ interface ItemTurnResult {
   sessionId?: string;
 }
 
-type LoopFollowUpOptions = Pick<TurnRequest, "model" | "harness" | "thinkingLevel" | "fastMode" | "attachments">;
+type LoopFollowUpOptions = Pick<TurnRequest, "model" | "thinkingLevel" | "fastMode" | "attachments">;
 
 type StageOptions = LoopFollowUpOptions & Pick<TurnRequest, "readOnly">;
 
@@ -337,7 +333,7 @@ function excerptReply(s: string): string {
 
 function transientOutcome(outcome: TriggerOutcome): boolean {
   if (outcome.authzFailed || !outcome.ran) return false;
-  return outcome.status === "queued" || (outcome.status === "failed" && isTransientErrorCode(outcome.errorCode));
+  return outcome.status === "failed" && isTransientErrorCode(outcome.errorCode);
 }
 
 function notRunnable(loop: Loop): LoopFireResult {
@@ -349,10 +345,6 @@ function notRunnable(loop: Loop): LoopFireResult {
 function excerpt(s: string | undefined): string {
   if (!s) return "";
   return s.length <= REPLY_EXCERPT_MAX ? s : `${s.slice(0, REPLY_EXCERPT_MAX - 3)}...`;
-}
-
-function promptText(value: string): string {
-  return value.replaceAll("```", "ʼʼʼ");
 }
 
 function playbookText(loop: Loop): string {
@@ -562,7 +554,6 @@ export function createLoopFireService(deps: LoopFireDeps): LoopFireService {
       threadRef,
       surface: "loop",
       ...(options?.model ? { model: options.model } : {}),
-      ...(options?.harness ? { harness: options.harness } : {}),
       ...(options?.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
       ...(typeof options?.fastMode === "boolean" ? { fastMode: options.fastMode } : {}),
       ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
@@ -732,7 +723,7 @@ export function createLoopFireService(deps: LoopFireDeps): LoopFireService {
       return { status: "silent", note: "duplicate fire key" };
     }
     const threadRef = loopFireThreadRef(loopId, fireKey);
-    if ((loop.surface === "inbox" || loop.surface?.startsWith("inbox:")) && options?.enumerate !== false) {
+    if (loop.surface?.startsWith("inbox:") && options?.enumerate !== false) {
       if (!isRunnable(loop)) return notRunnable(loop);
       let failure: unknown;
       try {
@@ -740,7 +731,7 @@ export function createLoopFireService(deps: LoopFireDeps): LoopFireService {
           loop,
           `${fireKey}:sync`,
           threadRef,
-          loop.surface === "inbox" ? renderInboxSyncTask(loop.id) : renderSourceInboxTask(loop.id, loop.sources![0]!),
+          renderSourceInboxTask(loop.id, loop.sources![0]!),
         );
         if (!outcome.ran && !outcome.authzFailed) return { status: "silent", note: "duplicate fire key" };
         failure = stageFailure("inbox sync", outcome)?.error;

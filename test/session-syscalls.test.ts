@@ -2,13 +2,10 @@ import { wireRunResultDeliveries, runResultDelivery } from "../src/delivery/run-
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createControlService } from "../src/api/control-service.ts";
 import { deliveryCandidatesFor } from "../src/core/orchestrator/turn-helpers.ts";
-import { createMemoryMap, jsonbStringify } from "../src/persistence/durable-map.ts";
+import { jsonbStringify } from "../src/util/text.ts";
 import { createSessionMailbox, type SessionMailbox, type SessionMessage } from "../src/sessions/session-mailbox.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createMemorySessionStore } from "../src/sessions/memory-session-store.ts";
-import { createMemoryRunStore } from "../src/runs/memory-run-store.ts";
-import { createMemoryRunSignalStore } from "../src/runs/run-signal-store.ts";
 import {
   createSessionSyscalls,
   deliverSubagentMail,
@@ -16,15 +13,20 @@ import {
   renderSubagentMail,
   SUBAGENT_TREE_RUN_CAP,
   requiresDelegation,
-  sessionTreeRunCount,
+  sessionTreeRuns,
   delegatedAuthorizationOrigin,
   stopSessionTree,
+  sessionContextOf,
 } from "../src/sessions/session-syscalls.ts";
-import type { Run } from "../src/runs/run-store.ts";
 import { scopeId, type Conversation, type Principal, type ScopeId, type Session } from "../src/types.ts";
 import type { SessionStore } from "../src/sessions/session-store.ts";
-import type { RunStore } from "../src/runs/run-store.ts";
+import type { Run, RunStore } from "../src/runs/run-store.ts";
 import type { OrchestratorInput } from "../src/core/orchestrator.ts";
+import { createPostgresSessionStore } from "../src/sessions/postgres-session-store.ts";
+import type { AdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { testAdvisoryLock, testDatabaseUrl, testMap } from "./support/test-database.ts";
+import { createPostgresRunStore } from "../src/runs/postgres-run-store.ts";
+import { createPostgresRunSignalStore } from "../src/runs/postgres-run-signal-store.ts";
 
 const actor: Principal = { id: "U1", type: "internal", displayName: "Alex" };
 const scope: ScopeId = scopeId("personal", "U1");
@@ -34,7 +36,8 @@ interface Rig {
   mailbox: SessionMailbox;
   sessions: SessionStore;
   runs: RunStore;
-  signals: ReturnType<typeof createMemoryRunSignalStore>;
+  signals: ReturnType<typeof createPostgresRunSignalStore>;
+  advisoryLock: AdvisoryLock;
   room: Session;
   syscallsFor(session: Session): ReturnType<ReturnType<typeof createSessionSyscalls>["forTurn"]>;
 }
@@ -43,20 +46,26 @@ async function rig(opts?: {
   treeRunCap?: number;
   prepareRequest?: (request: OrchestratorInput) => Promise<OrchestratorInput>;
 }): Promise<Rig> {
-  const sessions = createMemorySessionStore();
-  const { runs } = createMemoryRunStore();
-  const signals = createMemoryRunSignalStore();
-  const mailbox = createSessionMailbox(createMemoryMap<SessionMessage>());
+  const sessions = createPostgresSessionStore(testDatabaseUrl());
+  const { runs } = createPostgresRunStore(testDatabaseUrl());
+  const signals = createPostgresRunSignalStore(testDatabaseUrl());
+  const mailbox = createSessionMailbox(testMap<SessionMessage>());
+  const advisoryLock = testAdvisoryLock();
   const factory = createSessionSyscalls({
     mailbox,
     sessions,
     runs,
     signals,
+    advisoryLock,
     maxAttempts: 3,
     ...(opts?.treeRunCap !== undefined ? { treeRunCap: opts.treeRunCap } : {}),
     ...(opts?.prepareRequest ? { prepareRequest: opts.prepareRequest } : {}),
   });
-  const room = await sessions.getOrCreateByThread("slack:dm:D1", "dm", scope, undefined, "slack");
+  const room = await recordContext(
+    sessions,
+    await sessions.getOrCreateByThread("slack:dm:D1", "dm", scope, undefined, "slack"),
+    { actor, conversation, surface: "slack", deliveryTarget: "D1", timezone: "America/Los_Angeles" },
+  );
   await sessions.updateTitle(room.id, "dm with alex");
   await sessions.addParticipant(room.id, actor.id);
   const binding = (session: Session) => ({
@@ -75,9 +84,28 @@ async function rig(opts?: {
     sessions,
     runs,
     signals,
+    advisoryLock,
     room,
     syscallsFor: (session) => factory.forTurn(binding(session)),
   };
+}
+
+async function recordContext(
+  sessions: SessionStore,
+  session: Session,
+  request: Pick<OrchestratorInput, "actor" | "conversation"> & Partial<OrchestratorInput>,
+): Promise<Session> {
+  return sessions.getOrCreateByThread(
+    session.threadRef,
+    session.type,
+    session.scopeId,
+    undefined,
+    undefined,
+    undefined,
+    {
+      context: sessionContextOf({ origin: { kind: "human" }, surface: "web", text: "", ...request }),
+    },
+  );
 }
 
 async function freshSession(sessions: SessionStore, id: string): Promise<Session> {
@@ -109,12 +137,12 @@ test("open creates a child session with parent pointer, spawn meta, and a queued
 for (const explicit of [
   {},
   { fastMode: false },
-  { model: "chosen-model", harness: "pi", thinkingLevel: "high", fastMode: false },
+  { model: "chosen-model", thinkingLevel: "high", fastMode: false },
   { model: "chosen-model", fastMode: true },
 ]) {
   test(`child followups preserve only explicit runtime choices: ${JSON.stringify(explicit)}`, async () => {
-    const runtimeKeys = ["model", "harness", "thinkingLevel", "fastMode"] as const;
-    let defaults = { model: "old-default", harness: "pi", thinkingLevel: "low", fastMode: true };
+    const runtimeKeys = ["model", "thinkingLevel", "fastMode"] as const;
+    let defaults = { model: "old-default", thinkingLevel: "low", fastMode: true };
     const preparedInputs: OrchestratorInput[] = [];
     const r = await rig({
       prepareRequest: async (request) => {
@@ -135,8 +163,8 @@ for (const explicit of [
     const claimed = await r.runs.claimById(first.id, "worker", 60_000);
     assert.ok(claimed);
     await r.runs.complete(first.id, claimed.leaseToken!, { status: "ok", reply: "done" });
-    defaults = { model: "new-default", harness: "claude", thinkingLevel: "medium", fastMode: false };
-    const followup = await syscalls.write({ followup: true, target: child.id, text: "next task" });
+    defaults = { model: "new-default", thinkingLevel: "medium", fastMode: false };
+    const followup = await syscalls.write({ wake: true, target: child.id, text: "next task" });
     assert.ok(followup.ok);
     assert.equal(followup.delivered, "queued_turn");
     const next = (await r.runs.inFlightForThread(child.threadRef))[0]!;
@@ -148,13 +176,10 @@ for (const explicit of [
   });
 }
 
-test("empty writes name the action and field the caller used", async () => {
+test("empty writes name the field the caller must fill", async () => {
   const r = await rig();
   const opened = await r.syscallsFor(r.room).open({ task: "work" });
   assert.ok(opened.ok);
-  const followup = await r.syscallsFor(r.room).write({ followup: true, target: opened.sessionId });
-  assert.ok(!followup.ok);
-  assert.match(followup.message, /^followup_task requires `task`/);
   const message = await r.syscallsFor(r.room).write({ target: opened.sessionId, text: "  " });
   assert.ok(!message.ok);
   assert.match(message.message, /^send_message requires `text`/);
@@ -163,19 +188,47 @@ test("empty writes name the action and field the caller used", async () => {
   assert.match(self.message, /cannot message itself/);
 });
 
-test("followup tasks cannot turn an ordinary session into a child", async () => {
+test("a wake cannot turn an ordinary session into a child or start its turn", async () => {
   const r = await rig();
   const ordinary = await r.sessions.getOrCreateByThread("web:ordinary", "dm", scope, undefined, "web");
   await r.sessions.addParticipant(ordinary.id, actor.id);
+  await recordContext(r.sessions, ordinary, { actor, conversation, surface: "web" });
   await r.runs.enqueue({
     sessionId: ordinary.threadRef,
     request: { actor, conversation, surface: "web", origin: { kind: "human" }, text: "hello" },
   });
-  const out = await r.syscallsFor(r.room).write({ followup: true, target: ordinary.id, text: "new task" });
-  assert.ok(!out.ok);
-  assert.match(out.message, /only target an attached subagent/);
+  const out = await r.syscallsFor(r.room).write({ wake: true, target: ordinary.id, text: "new task" });
+  assert.ok(out.ok);
+  assert.equal(out.delivered, "queued_message");
+  assert.match(out.notWoken ?? "", /top-level conversation/);
   assert.equal((await freshSession(r.sessions, ordinary.id)).parentSessionId, undefined);
   assert.equal((await r.runs.inFlightForThread(ordinary.threadRef)).length, 1);
+});
+
+test("a wake starts an idle child's turn or queues one behind busy work; wake:false only leaves mail", async () => {
+  const r = await rig();
+  const opened = await r.syscallsFor(r.room).open({ task: "work" });
+  assert.ok(opened.ok);
+  const child = await freshSession(r.sessions, opened.sessionId);
+  const [first] = await r.runs.inFlightForThread(child.threadRef);
+  const claimed = await r.runs.claimById(first!.id, "worker", 60_000);
+  const busy = await r.syscallsFor(r.room).write({ wake: true, target: child.id, text: "review again" });
+  assert.ok(busy.ok);
+  assert.deepEqual([busy.delivered, busy.busy], ["queued_turn", true]);
+  assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 2);
+  await r.runs.complete(first!.id, claimed!.leaseToken!, { status: "ok", reply: "done" });
+  const [second] = await r.runs.inFlightForThread(child.threadRef);
+  const next = await r.runs.claimById(second!.id, "worker", 60_000);
+  await r.runs.complete(second!.id, next!.leaseToken!, { status: "ok", reply: "reviewed" });
+  const quiet = await r.syscallsFor(r.room).write({ wake: false, target: child.id, text: "fyi" });
+  assert.ok(quiet.ok);
+  assert.deepEqual([quiet.delivered, quiet.busy], ["queued_message", false]);
+  assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 0);
+  assert.equal((await r.mailbox.pending(child.id)).length, 1);
+  const idle = await r.syscallsFor(r.room).write({ wake: true, target: child.id, text: "one more pass" });
+  assert.ok(idle.ok);
+  assert.deepEqual([idle.delivered, idle.busy], ["queued_turn", false]);
+  assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 1);
 });
 
 test("nested sessions share the same tree without an artificial depth limit", async () => {
@@ -209,7 +262,7 @@ test("write queues separately from a running child and interrupts explicitly", a
   const claimed = await r.runs.claimById(queued.id, "w1", 60_000);
   assert.ok(claimed);
 
-  const steered = await syscalls.write({ followup: true, target: opened.sessionId, text: "focus on the canary" });
+  const steered = await syscalls.write({ wake: true, target: opened.sessionId, text: "focus on the canary" });
   assert.ok(steered.ok);
   assert.equal(steered.delivered, "queued_turn");
   const pending = await r.signals.takePending(queued.id);
@@ -224,7 +277,7 @@ test("write queues separately from a running child and interrupts explicitly", a
   assert.equal((await r.signals.takePending(queued.id))[0]!.kind, "abort");
 
   await r.runs.complete(queued.id, claimed!.leaseToken!, { status: "ok", reply: "done" });
-  const retask = await syscalls.write({ followup: true, target: "watch_deploy", text: "check it again" });
+  const retask = await syscalls.write({ wake: true, target: "watch_deploy", text: "check it again" });
   assert.ok(retask.ok);
   assert.equal(retask.delivered, "queued_turn");
   const rerun = await r.runs.inFlightForThread(child.threadRef);
@@ -258,10 +311,8 @@ test("read lists children with status and renders a child's recent transcript", 
   const opened = await syscalls.open({ task: "research callers", name: "research_callers" });
   assert.ok(opened.ok);
   const child = await freshSession(r.sessions, opened.sessionId);
-  const { lease } = await r.sessions.acquireLease(child.id, "turn");
-  assert.ok(lease);
-  await r.sessions.append(lease!, { type: "assistant", payload: { text: "found 3 call sites" }, scopeLabel: scope });
-  await r.sessions.releaseLease(lease!);
+  const writer = { sessionId: child.id };
+  await r.sessions.append(writer, { kind: "AgentMessage", text: "found 3 call sites" });
 
   const list = await syscalls.read({});
   assert.ok(list.ok && list.mode === "children");
@@ -314,9 +365,8 @@ test("a silent child mails a completed-without-reply notice without borrowing tr
   const opened = await r.syscallsFor(r.room).open({ task: "quiet work" });
   assert.ok(opened.ok);
   const child = await freshSession(r.sessions, opened.sessionId);
-  const { lease } = await r.sessions.acquireLease(child.id, "turn");
-  await r.sessions.append(lease!, { type: "assistant", payload: { text: "halfway there" }, scopeLabel: scope });
-  await r.sessions.releaseLease(lease!);
+  const writer = { sessionId: child.id };
+  await r.sessions.append(writer, { kind: "AgentMessage", text: "halfway there" });
   const queued = (await r.runs.inFlightForThread(child.threadRef))[0]!;
   const claimed = await r.runs.claimById(queued.id, "w1", 60_000);
   await r.runs.complete(queued.id, claimed!.leaseToken!, { status: "silent" });
@@ -367,7 +417,7 @@ test("mail envelope attributes stay well-formed and machine-parseable when the t
   assert.equal(head[3], "final_answer");
 });
 
-test("concurrent opens and re-tasking share one admission limit", async () => {
+test("concurrent opens and wakes share one admission limit; a wake past it sends nothing and says how to leave mail", async () => {
   const r = await rig({ treeRunCap: 1 });
   const opened = await Promise.all([
     r.syscallsFor(r.room).open({ task: "one" }),
@@ -382,21 +432,18 @@ test("concurrent opens and re-tasking share one admission limit", async () => {
   await r.runs.complete(queued!.id, claimed!.leaseToken!, { status: "ok", reply: "done" });
   const second = await r.syscallsFor(r.room).open({ task: "another" });
   assert.ok(second.ok);
-  const rewritten = await r.syscallsFor(r.room).write({ followup: true, target: child.id, text: "again" });
-  assert.equal(rewritten.ok, false);
+  const rewritten = await r.syscallsFor(r.room).write({ wake: true, target: child.id, text: "again" });
+  assert.ok(!rewritten.ok);
+  assert.match(rewritten.message, /all 1 session run slots are in use; nothing was sent.*wake:false/);
+  assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 0);
+  assert.equal((await r.mailbox.pending(child.id)).length, 0);
 });
 
 test("session reads hide history outside the viewer's participant tenure", async () => {
   const r = await rig();
   const target = await r.sessions.getOrCreateByThread("web:private-old", "dm", scope);
-  const { lease } = await r.sessions.acquireLease(target.id);
-  assert.ok(lease);
-  await r.sessions.append(lease, {
-    type: "assistant",
-    payload: { text: "hidden-before-membership" },
-    scopeLabel: scope,
-  });
-  await r.sessions.releaseLease(lease);
+  const writer = { sessionId: target.id };
+  await r.sessions.append(writer, { kind: "AgentMessage", text: "hidden-before-membership" });
   await r.sessions.addParticipant(target.id, actor.id);
   const view = await r.syscallsFor(r.room).read({ target: target.id });
   assert.ok(view.ok && view.mode === "transcript");
@@ -410,6 +457,7 @@ test("child runs retain the managed roster and read-only floor", async () => {
     sessions: r.sessions,
     runs: r.runs,
     signals: r.signals,
+    advisoryLock: r.advisoryLock,
     maxAttempts: 3,
   }).forTurn({
     session: r.room,
@@ -507,16 +555,12 @@ test("adopting into a fresh web parent never delivers to the old parent's surfac
     ),
     /verified runtime context/,
   );
-  await r.runs.enqueue({
-    sessionId: destination.threadRef,
-    request: {
-      actor,
-      conversation: { ...conversation, threadRef: destination.threadRef },
-      origin: { kind: "direct" },
-      surface: "web",
-      deliveryTarget: destination.threadRef,
-      text: "hello",
-    },
+  await recordContext(r.sessions, destination, {
+    actor,
+    conversation: { ...conversation, threadRef: destination.threadRef },
+    origin: { kind: "direct" },
+    surface: "web",
+    deliveryTarget: destination.threadRef,
   });
   await deliverSubagentMail(
     { mailbox: r.mailbox, sessions: r.sessions, runs: r.runs, maxAttempts: 3, delegationEnabled: async () => true },
@@ -550,19 +594,18 @@ test("ordinary-session messages queue privately without steering an externally d
   const r = await rig();
   const target = await r.sessions.getOrCreateByThread("web:U1:peer", "dm", scope);
   await r.sessions.addParticipant(target.id, actor.id);
-  const { run } = await r.runs.enqueue({
-    sessionId: target.threadRef,
-    request: {
-      actor,
-      conversation: { ...conversation, threadRef: target.threadRef },
-      origin: { kind: "direct" },
-      surface: "slack",
-      deliveryTarget: "D-other",
-      deliveryCandidates: [{ target: "D-other", label: "DM" }],
-      surfaceTools: true,
-      text: "original task",
-    },
-  });
+  const original = {
+    actor,
+    conversation: { ...conversation, threadRef: target.threadRef },
+    origin: { kind: "direct" as const },
+    surface: "slack",
+    deliveryTarget: "D-other",
+    deliveryCandidates: [{ target: "D-other", label: "DM" }],
+    surfaceTools: true,
+    text: "original task",
+  };
+  await recordContext(r.sessions, target, original);
+  const { run } = await r.runs.enqueue({ sessionId: target.threadRef, request: original });
   await r.runs.claimById(run.id, "worker", 60_000);
   const result = await r.syscallsFor(r.room).write({ target: target.id, text: "an intermediate update" });
   assert.ok(result.ok);
@@ -571,7 +614,12 @@ test("ordinary-session messages queue privately without steering an externally d
   assert.equal((await r.runs.inFlightForThread(target.threadRef)).length, 1);
   const [mail] = await r.mailbox.pending(target.id);
   assert.match(mail!.text, /an intermediate update/);
-  assert.equal((await r.syscallsFor(r.room).write({ target: target.id, text: "wake", followup: true })).ok, false);
+  const woken = await r.syscallsFor(r.room).write({ target: target.id, text: "wake", wake: true });
+  assert.ok(woken.ok);
+  assert.equal(woken.delivered, "queued_message");
+  assert.equal(woken.busy, true);
+  assert.match(woken.notWoken ?? "", /top-level conversation/);
+  assert.equal((await r.runs.inFlightForThread(target.threadRef)).length, 1);
 });
 
 test("read-only callers cannot steer writable children and preserve the floor when queuing", async () => {
@@ -586,17 +634,18 @@ test("read-only callers cannot steer writable children and preserve the floor wh
     sessions: r.sessions,
     runs: r.runs,
     signals: r.signals,
+    advisoryLock: r.advisoryLock,
     maxAttempts: 3,
   }).forTurn({
     session: r.room,
     scopeId: scope,
     request: { actor, conversation, readOnly: true },
   });
-  const refused = await api.write({ followup: true, target: child.id, text: "change things" });
+  const refused = await api.write({ wake: true, target: child.id, text: "change things" });
   assert.ok(refused.ok);
   assert.deepEqual(await r.signals.takePending(run!.id), []);
   await r.runs.complete(run!.id, claimed!.leaseToken!, { status: "ok", reply: "finished" });
-  const queued = await api.write({ followup: true, target: child.id, text: "inspect only" });
+  const queued = await api.write({ wake: true, target: child.id, text: "inspect only" });
   assert.ok(queued.ok);
   assert.equal((await r.runs.inFlightForThread(child.threadRef))[0]!.request.readOnly, true);
 });
@@ -613,6 +662,7 @@ test("writes revalidate access even while a target is running", async () => {
     sessions: r.sessions,
     runs: r.runs,
     signals: r.signals,
+    advisoryLock: r.advisoryLock,
     maxAttempts: 3,
     authorize: async (session) => session.id !== child.id,
   }).forTurn({ session: r.room, scopeId: scope, request: { actor, conversation } });
@@ -689,6 +739,7 @@ test("private session replies stay read-only, queue behind running work, and do 
     sessions: r.sessions,
     runs: r.runs,
     signals: r.signals,
+    advisoryLock: r.advisoryLock,
     maxAttempts: 3,
   });
   const privateCaller = factory.forTurn({
@@ -704,7 +755,11 @@ test("private session replies stay read-only, queue behind running work, and do 
   assert.equal((await r.signals.takePending(initial.id)).length, 0);
   assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 1);
   assert.equal((await r.mailbox.pending(child.id)).length, 1);
-  assert.equal((await privateCaller.write({ target: child.id, text: "wake", followup: true })).ok, false);
+  const woken = await privateCaller.write({ target: child.id, text: "wake", wake: true });
+  assert.ok(woken.ok);
+  assert.match(woken.notWoken ?? "", /private turn/);
+  assert.equal((await r.runs.inFlightForThread(child.threadRef)).length, 1);
+  assert.equal((await r.mailbox.pending(child.id)).length, 2);
   const exhausted = factory.forTurn({
     session: r.room,
     scopeId: scope,
@@ -725,6 +780,7 @@ test("session tools cannot bypass swarm worker admission or message budgets", as
     sessions: r.sessions,
     runs: r.runs,
     signals: r.signals,
+    advisoryLock: r.advisoryLock,
     maxAttempts: 3,
   });
   const rootNotification = factory.forTurn({
@@ -830,7 +886,7 @@ test("follow-up retries recover the accepted run before checking full capacity",
     }
     return receipt;
   });
-  const request = { target: opened.sessionId, text: "more\u0000 work\ud800", followup: true, requestId: "stable" };
+  const request = { target: opened.sessionId, text: "more\u0000 work\ud800", wake: true, requestId: "stable" };
   assert.equal((await api.write(request)).ok, false);
   assert.equal((await api.write(request)).ok, true);
   assert.equal((await api.write({ ...request, text: "changed" })).ok, false);
@@ -839,7 +895,7 @@ test("follow-up retries recover the accepted run before checking full capacity",
 });
 
 test("mailbox survives recreation and rejects acknowledgements for another recipient", async () => {
-  const backing = createMemoryMap<SessionMessage>();
+  const backing = testMap<SessionMessage>();
   const mail = createSessionMailbox(backing);
   const message: SessionMessage = {
     id: "one",
@@ -877,6 +933,36 @@ test("wait is cancelled and disabled actors cannot open or send", async () => {
   assert.equal((await api.write({ target: "any", text: "forbidden" })).ok, false);
 });
 
+test("an empty mailbox check skips sender validation and a delivered message still validates", async () => {
+  const r = await rig();
+  let checks = 0;
+  const factory = createSessionSyscalls({
+    ...r,
+    maxAttempts: 3,
+    enabled: async () => {
+      checks++;
+      return true;
+    },
+  });
+  const api = factory.forTurn({ session: r.room, scopeId: scope, request: { actor, conversation } });
+  assert.deepEqual(await api.receive!(), []);
+  assert.equal(checks, 0);
+  const one = await api.open({ task: "one", name: "one" });
+  const two = await api.open({ task: "two", name: "two" });
+  assert.ok(one.ok && two.ok);
+  const sender = r.syscallsFor(await freshSession(r.sessions, one.sessionId));
+  assert.equal((await sender.write({ target: "two", text: "shared finding" })).ok, true);
+  const peer = factory.forTurn({
+    session: await freshSession(r.sessions, two.sessionId),
+    scopeId: scope,
+    request: { actor, conversation },
+  });
+  checks = 0;
+  const mail = await peer.receive!();
+  assert.equal(mail.length, 1);
+  assert.equal(checks, 1);
+});
+
 test("queued results recheck source-entry visibility after participant tenure changes", async () => {
   const r = await rig();
   const other: Principal = { id: "U2", type: "internal" };
@@ -893,13 +979,8 @@ test("queued results recheck source-entry visibility after participant tenure ch
   const opened = await api.open({ task: "shared result" });
   assert.ok(opened.ok);
   const child = await freshSession(r.sessions, opened.sessionId);
-  const { lease } = await r.sessions.acquireLease(child.id);
-  const entry = await r.sessions.append(lease!, {
-    type: "assistant",
-    payload: { text: "OLD_PRIVATE_RESULT" },
-    scopeLabel: sharedScope,
-  });
-  await r.sessions.releaseLease(lease!);
+  const writer = { sessionId: child.id };
+  const entry = await r.sessions.append(writer, { kind: "AgentMessage", text: "OLD_PRIVATE_RESULT" });
   const [run] = await r.runs.inFlightForThread(child.threadRef);
   const claimed = await r.runs.claimById(run!.id, "child-worker", 30_000);
   await r.runs.complete(run!.id, claimed!.leaseToken!, {
@@ -914,7 +995,7 @@ test("queued results recheck source-entry visibility after participant tenure ch
   assert.equal((await api.receive!()).length, 1);
   await r.sessions.removeParticipant(child.id, other.id);
   await r.sessions.addParticipant(child.id, other.id);
-  assert.equal((await r.sessions.visibleEntries(child.id, other.id)).length, 0);
+  assert.equal((await r.sessions.visibleItems(child.id, other.id)).length, 0);
   assert.deepEqual(await api.receive!(), []);
   assert.equal((await r.mailbox.pending(shared.id)).length, 1);
 });
@@ -1005,7 +1086,7 @@ test("delegated automation retains explicit unattended grants and owner-keychain
   assert.equal(queued.request.origin.useOwnerKeychain, true);
   const claimed = await r.runs.claimById(queued.id, "w1", 60000);
   await r.runs.complete(queued.id, claimed!.leaseToken!, { status: "ok", reply: "done" });
-  assert.ok((await api.write({ target: child.id, text: "finish the report", followup: true })).ok);
+  assert.ok((await api.write({ target: child.id, text: "finish the report", wake: true })).ok);
   const followup = (await r.runs.inFlightForThread(child.threadRef))[0]!;
   assert.deepEqual(followup.request.unattendedGrants, ["admin.sessions.read"]);
   assert.ok(followup.request.origin.kind === "automation");
@@ -1032,9 +1113,7 @@ test("follow-up tasks cannot inherit a prior caller's automation authority", asy
   const queued = (await r.runs.inFlightForThread(child.threadRef))[0]!;
   const claimed = await r.runs.claimById(queued.id, "w1", 60000);
   await r.runs.complete(queued.id, claimed!.leaseToken!, { status: "ok", reply: "done" });
-  assert.ok(
-    (await r.syscallsFor(r.room).write({ target: child.id, text: "unprivileged follow-up", followup: true })).ok,
-  );
+  assert.ok((await r.syscallsFor(r.room).write({ target: child.id, text: "unprivileged follow-up", wake: true })).ok);
   const next = (await r.runs.inFlightForThread(child.threadRef))[0]!;
   assert.equal(next.request.unattendedGrants, undefined);
   assert.ok(next.request.origin.kind === "automation");
@@ -1176,7 +1255,7 @@ test("unrelated automated follow-ups cannot borrow earlier human authority", asy
     scopeId: scope,
     request: { ...parent.run.request, runId: parent.run.id },
   });
-  assert.ok((await api.write({ target: r.child.id, text: "new scheduled task", followup: true })).ok);
+  assert.ok((await api.write({ target: r.child.id, text: "new scheduled task", wake: true })).ok);
   const next = (await r.runs.inFlightForThread(r.child.threadRef))[0]!;
   assert.equal(next.request.delegatingRunId, parent.run.id);
   assert.equal(await delegatedAuthorizationOrigin(next.request, r), undefined);
@@ -1271,7 +1350,7 @@ for (const surface of ["slack", "web"] as const) {
       scopeId: scope,
       request: { ...wake.request, runId: wake.id },
     });
-    assert.ok((await api.write({ target: r.child.id, text: "step two", followup: true })).ok);
+    assert.ok((await api.write({ target: r.child.id, text: "step two", wake: true })).ok);
     const next = (await r.runs.inFlightForThread(r.child.threadRef))[0]!;
     assert.equal((await delegatedAuthorizationOrigin(next.request, r))?.kind, "human");
     await r.sessions.setParentSession(r.child.id, null);
@@ -1297,7 +1376,7 @@ test("completed children do not fill a working parent's run slots and consumed r
     await r.runs.complete(run!.id, claimed!.leaseToken!, { status: "ok", reply: `result ${i}` });
     const finished = (await r.runs.get(run!.id))!;
     assert.equal(await deliverSubagentMail(deps, finished), false);
-    assert.equal(await sessionTreeRunCount(r.sessions, r.runs, r.room), 1);
+    assert.equal((await sessionTreeRuns(r.sessions, r.runs, r.room)).length, 1);
   }
   const pending = await r.runs.pendingReturns();
   assert.equal(pending.length, 12);
@@ -1314,7 +1393,7 @@ test("completed children do not fill a working parent's run slots and consumed r
     await r.runs.markReturned(run.id);
   }
   assert.deepEqual(await r.runs.pendingReturns(), []);
-  assert.equal(await sessionTreeRunCount(r.sessions, r.runs, r.room), 1);
+  assert.equal((await sessionTreeRuns(r.sessions, r.runs, r.room)).length, 1);
 });
 
 test("unread completions survive parent shutdown and share one pending wakeup", async () => {
@@ -1415,7 +1494,6 @@ for (const addressed of [true, false]) {
       gatewayContext: { location: "original DM", details: { channel: "D1" }, instructions: "Reply in Slack" },
       timezone: "America/Los_Angeles",
       model: "test-model",
-      harness: "pi",
       thinkingLevel: "high",
       fastMode: false,
       skipMemory: true,
@@ -1566,7 +1644,7 @@ test("stopping an idle coordinator cancels running and queued descendants and bl
   assert.equal((await r.signals.pending(run.id))[0]!.signal.kind, "abort");
   const late = await childApi.open({ task: "late spawn" });
   assert.equal(late.ok, false);
-  const followup = await childApi.write({ target: grandchild.sessionId, followup: true, text: "late followup" });
+  const followup = await childApi.write({ target: grandchild.sessionId, wake: true, text: "late followup" });
   assert.equal(followup.ok, false);
   await r.runs.complete(run.id, claimed!.leaseToken!, { status: "ok", reply: "late result" });
   assert.equal(
@@ -1673,27 +1751,31 @@ for (const surface of ["slack", "web"] as const) {
 test("children of a Slack group turn keep its source so external-workspace policy admits them", async () => {
   const { externalSlackRequestAllowed } = await import("../src/resolution/external-slack.ts");
   const { externalSlackNamespace } = await import("../src/slack/external-access.ts");
+  const { slackSurfaceOrigin } = await import("../src/surfaces/slack/adapter.ts");
   const access = { companyDomains: ["partner.example"], companyTeamIds: ["TCOMPANY"], serviceCredentials: ["search"] };
   const policies = { ext: access };
   const admitted = (request: OrchestratorInput) =>
     externalSlackRequestAllowed({ ...request, surface: request.surface ?? "" }, policies);
-  const sessions = createMemorySessionStore();
-  const { runs } = createMemoryRunStore();
+  const sessions = createPostgresSessionStore(testDatabaseUrl());
+  const { runs } = createPostgresRunStore(testDatabaseUrl());
   const factory = createSessionSyscalls({
-    mailbox: createSessionMailbox(createMemoryMap<SessionMessage>()),
+    mailbox: createSessionMailbox(testMap<SessionMessage>()),
     sessions,
     runs,
-    signals: createMemoryRunSignalStore(),
+    signals: createPostgresRunSignalStore(testDatabaseUrl()),
+    advisoryLock: testAdvisoryLock(),
     maxAttempts: 3,
   });
   const cases = [
     {
       threadRef: "slack:group:G1",
-      request: { slackSource: { accountId: "staff", teamId: "T1", userId: "U1" } },
+      request: { surfaceOrigin: slackSurfaceOrigin({ accountId: "staff", teamId: "T1", userId: "U1" }) },
     },
     {
       threadRef: `${externalSlackNamespace("T2", access)}:C2`,
-      request: { externalSlack: { accountId: "ext", teamId: "T2", userId: "U1", ...access } },
+      request: {
+        surfaceOrigin: slackSurfaceOrigin({ accountId: "ext", teamId: "T2", userId: "U1", external: access }),
+      },
     },
   ];
   for (const c of cases) {
@@ -1710,18 +1792,18 @@ test("children of a Slack group turn keep its source so external-workspace polic
     const child = await freshSession(sessions, opened.sessionId);
     const [run] = await runs.inFlightForThread(child.threadRef);
     assert.ok(admitted(run!.request));
-    assert.deepEqual(run!.request.externalSlack, "externalSlack" in c.request ? c.request.externalSlack : undefined);
-    const followed = await syscalls.write({ target: child.id, text: "more", followup: true });
+    assert.deepEqual(run!.request.surfaceOrigin, c.request.surfaceOrigin);
+    const followed = await syscalls.write({ target: child.id, text: "more", wake: true });
     assert.ok(followed.ok, JSON.stringify(followed));
     const latest = (await runs.inFlightForThread(child.threadRef)).at(-1)!;
     assert.ok(admitted(latest.request));
-    assert.deepEqual(latest.request.externalSlack, run!.request.externalSlack);
+    assert.deepEqual(latest.request.surfaceOrigin, run!.request.surfaceOrigin);
   }
 });
 
 test("sessions list shows only sidebar sessions the whole audience can see and create needs a live turn", async () => {
-  const sessions = createMemorySessionStore();
-  const { runs } = createMemoryRunStore();
+  const sessions = createPostgresSessionStore(testDatabaseUrl());
+  const { runs } = createPostgresRunStore(testDatabaseUrl());
   const started: Array<{ forkOf?: string; text?: string; title?: string; scopeId: ScopeId }> = [];
   const room = await sessions.getOrCreateByThread("web:U1:room", "dm", scope, undefined, "web");
   await sessions.updateTitle(room.id, "room");
@@ -1733,10 +1815,11 @@ test("sessions list shows only sidebar sessions the whole audience can see and c
   const guest: Principal = { id: "G1", type: "guest", displayName: "Guest" };
   await sessions.addParticipant(room.id, guest.id);
   const factory = createSessionSyscalls({
-    mailbox: createSessionMailbox(createMemoryMap<SessionMessage>()),
+    mailbox: createSessionMailbox(testMap<SessionMessage>()),
     sessions,
     runs,
-    signals: createMemoryRunSignalStore(),
+    signals: createPostgresRunSignalStore(testDatabaseUrl()),
+    advisoryLock: testAdvisoryLock(),
     maxAttempts: 3,
     conversations: {
       list: async () => [
@@ -1884,14 +1967,14 @@ for (const origin of [
     const opened = await childApi.open({ task: "inspect nested" });
     assert.ok(opened.ok);
     const child = (await r.sessions.get(opened.sessionId))!;
-    const nested = (await r.runs.latestForThread(child.threadRef))!;
+    const nested = (await r.runs.list({ threadRef: child.threadRef, limit: 1 }).then(([run]) => run))!;
     assert.equal(nested.request.origin.kind, origin.kind);
     assert.equal("messageTs" in nested.request.origin, false);
     assert.equal("entryTs" in nested.request.origin, false);
     assert.equal(nested.request.delegatingRunId, r.run.id);
     assert.equal(nested.request.sessionSenderId, r.child.id);
-    assert.ok((await childApi.write({ target: child.id, followup: true, text: "inspect again" })).ok);
-    const followup = (await r.runs.latestForThread(child.threadRef))!;
+    assert.ok((await childApi.write({ target: child.id, wake: true, text: "inspect again" })).ok);
+    const followup = (await r.runs.list({ threadRef: child.threadRef, limit: 1 }).then(([run]) => run))!;
     assert.equal(followup.request.origin.kind, origin.kind);
     assert.equal(followup.request.delegatingRunId, r.run.id);
   });
@@ -1907,7 +1990,7 @@ test("detaching an ancestor revokes a descendant's delegated live authority", as
   const opened = await api.open({ task: "inspect nested" });
   assert.ok(opened.ok);
   const nested = (await r.sessions.get(opened.sessionId))!;
-  const run = (await r.runs.latestForThread(nested.threadRef))!;
+  const run = (await r.runs.list({ threadRef: nested.threadRef, limit: 1 }).then(([run]) => run))!;
   assert.equal((await delegatedAuthorizationOrigin(run.request, r))?.kind, "human");
   await r.sessions.setParentSession(r.child.id, null);
   assert.equal(await delegatedAuthorizationOrigin(run.request, r), undefined);

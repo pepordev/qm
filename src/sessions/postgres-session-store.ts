@@ -1,12 +1,12 @@
+import { canonicalJson } from "../../cli/src/canonical-json.ts";
 import { DIRECTORY_MIGRATIONS } from "../directory/postgres-directory-store.ts";
 import { randomUUID } from "node:crypto";
-import { jsonbStringify } from "../persistence/durable-map.ts";
 import { likeContains } from "../persistence/like.ts";
 import { createPgPool, type PoolClient, withPgTransaction } from "../persistence/pg-pool.ts";
-import { jsonbSafeStringify, pgTextSafe } from "../util/text.ts";
+import { jsonbStringify, pgTextSafe } from "../util/text.ts";
 import { reportFailure } from "../util/errors.ts";
-import type { Session, SessionEntry, SessionType, ScopeId } from "../types.ts";
-import type { GoalRecord } from "../harness/goal.ts";
+import type { Session, SessionType, ScopeId } from "../types.ts";
+import type { GoalRecord } from "../agent/goal.ts";
 import type {
   NewSessionPin,
   SessionPin,
@@ -18,16 +18,11 @@ import type {
   ParticipantPageQuery,
   ParticipantScope,
   SessionDescendant,
-  GetEntriesOptions,
-  Lease,
-  LeaseAttempt,
-  LeaseHolder,
-  LeasePeek,
+  GetItemsOptions,
+  SessionWriter,
   LlmRequestRecord,
-  NewEntry,
   NewLlmRequest,
   ParticipantWindow,
-  ScreenSample,
   SessionOrigin,
   SessionOriginFilter,
   SessionPage,
@@ -38,64 +33,30 @@ import type {
   StoreOptions,
 } from "./session-store.ts";
 import { tsPrefixQuery } from "./entry-search.ts";
-import { ITEMS_CUTOVER_MIGRATIONS, LEGACY_TAPE_MIGRATIONS } from "./legacy-history-migrations.ts";
+import { SESSION_MIGRATIONS, SPEND_INDEXABLE } from "./session-schema.ts";
 import {
   cronIdOf,
-  legacyOriginPattern,
-  ORIGIN_ALTERNATION,
   promptEnvelopeBody,
   sessionOrigin,
-  stableOriginPattern,
-  threadRefCronIdExpr,
   userMessagePreview,
   isWebThread,
-  isOverheardEntry,
   DuplicateCallError,
 } from "./session-store.ts";
 import {
-  entryFromItem,
-  itemFromEntry,
   ITEM_COLUMNS,
-  type ItemRow,
+  type Item,
+  type NewItem,
+  storedItem,
   msOf,
   AGENT_REPLY_ITEM,
   SEARCHABLE_ITEM,
   searchTypeExpr,
-  USER_ITEM_KINDS,
+  isUserItem,
   USER_KINDS,
 } from "./items.ts";
-import { SECURITY_SCREEN_STEP, screenPayloadFromEnvelope } from "../security/security-posture.ts";
 
 const LLM_CAPTURE_PURGE_BATCH = 100;
 const ENVELOPE_TOUCH_MS = 24 * 60 * 60_000;
-
-const threadRefOriginExpr = (threadRef: string): string =>
-  `COALESCE(substring(${threadRef} FROM '${stableOriginPattern(ORIGIN_ALTERNATION)}'), substring(${threadRef} FROM '${legacyOriginPattern(ORIGIN_ALTERNATION)}'), 'conversation')`;
-
-const LOOP_OR_SWARM_REF = legacyOriginPattern("(loop|swarm)");
-
-const sessionOriginBackfillLoop = (candidates: string, keepSpendMarkers: boolean): string => `
-  after := '';
-  LOOP
-    SELECT array_agg(id ORDER BY id) INTO batch
-      FROM (SELECT id FROM sessions WHERE id > after AND ${candidates} ORDER BY id LIMIT 5000) candidates;
-    EXIT WHEN batch IS NULL;
-    UPDATE sessions SET origin = ${threadRefOriginExpr("thread_ref")}, origin_id = ${threadRefCronIdExpr("thread_ref")}
-     WHERE id = ANY(batch);${keepSpendMarkers ? "" : "\n    DELETE FROM session_spend_dirty WHERE writer = pg_current_xact_id();"}
-    after := batch[cardinality(batch)];
-    COMMIT;
-    PERFORM pg_sleep(0.25);
-  END LOOP;`;
-
-const SESSION_ORIGIN_BACKFILL_SQL = `DO $session_origin_backfill$
-DECLARE
-  batch text[];
-  after text;
-BEGIN${sessionOriginBackfillLoop(`origin IS NULL AND thread_ref !~ '${LOOP_OR_SWARM_REF}'`, false)}${sessionOriginBackfillLoop(
-  `(origin IS NULL OR origin = 'conversation') AND thread_ref ~ '${LOOP_OR_SWARM_REF}'`,
-  true,
-)}
-END $session_origin_backfill$`;
 
 function rowToGoal(r: Record<string, unknown>): GoalRecord {
   return {
@@ -126,6 +87,7 @@ export function rowToSession(r: Record<string, unknown>): Session {
     createdAt: Number(r.created_at),
     ...(r.title != null ? { title: r.title as string } : {}),
     ...(r.channel_name != null ? { channelName: r.channel_name as string } : {}),
+    ...(r.side_chat ? { sideChat: r.side_chat as Session["sideChat"] } : {}),
     ...(r.forked_from_session_id != null && r.fork_boundary_seq != null
       ? {
           forkedFrom: {
@@ -136,7 +98,12 @@ export function rowToSession(r: Record<string, unknown>): Session {
         }
       : {}),
     ...(r.parent_session_id != null ? { parentSessionId: r.parent_session_id as string } : {}),
+    ...(r.origin != null ? { origin: r.origin as SessionOrigin } : {}),
     ...(r.spawn_meta != null ? { spawnMeta: JSON.parse(r.spawn_meta as string) as Session["spawnMeta"] } : {}),
+    ...((r.slack_binding as { author?: unknown } | null)?.author
+      ? { surfaceBinding: r.slack_binding as Session["surfaceBinding"] }
+      : {}),
+    ...(r.runtime != null ? { runtime: r.runtime as Session["runtime"] } : {}),
   };
 }
 
@@ -165,12 +132,6 @@ function rowToLlmRequest(r: Record<string, unknown>): LlmRequestRecord {
     promptHash: r.prompt_hash == null ? null : (r.prompt_hash as string),
     ...(r.prompt_body != null ? { promptEnvelope: JSON.parse(r.prompt_body as string) } : {}),
     truncated: Boolean(r.truncated),
-    ttftMs: r.ttft_ms == null ? null : Number(r.ttft_ms),
-    durationMs: r.duration_ms == null ? null : Number(r.duration_ms),
-    stepGapMs: r.step_gap_ms == null ? null : Number(r.step_gap_ms),
-    toolWallMs: r.tool_wall_json != null ? (JSON.parse(r.tool_wall_json as string) as number[]) : null,
-    gapPhases:
-      r.gap_phases_json != null ? (JSON.parse(r.gap_phases_json as string) as LlmRequestRecord["gapPhases"]) : null,
     usage: r.usage_json != null ? (JSON.parse(r.usage_json as string) as LlmRequestRecord["usage"]) : null,
     transport:
       r.transport_json != null ? (JSON.parse(r.transport_json as string) as LlmRequestRecord["transport"]) : null,
@@ -188,52 +149,30 @@ function rowToParticipantWindow(r: Record<string, unknown>): ParticipantWindow {
   };
 }
 
-function rowToEntry(r: Record<string, unknown>): SessionEntry {
-  return entryFromItem({
+function rowToItem(r: Record<string, unknown>): Item {
+  return {
     sessionId: r.session_id as string,
     seq: Number(r.seq),
-    ...(Object.fromEntries(
+    createdAt: Number(r.created_at),
+    ...Object.fromEntries(
       ITEM_COLUMNS.map(([, key, type]) => [
         key,
         type === "bigint" && r[key] != null ? Number(r[key]) : (r[key] ?? null),
       ]),
-    ) as unknown as ItemRow),
-    scopeLabel: r.scope_label as ScopeId,
-    createdAt: Number(r.created_at),
-  });
+    ),
+  } as Item;
 }
 
-const ITEM_FIELDS = `i.session_id, i.seq, ${ITEM_COLUMNS.map(([column, key]) => `${column === "blob_sha" ? "encode(i.blob_sha, 'hex')" : `i.${column}`} AS "${key}"`).join(",")}, ts.scope_id AS scope_label, ${msOf("i.created_at")} AS created_at`;
-const ITEM_FROM = "items i JOIN sessions ts ON ts.id = i.session_id";
+const ITEM_FIELDS = `i.session_id, i.seq, ${ITEM_COLUMNS.map(([column, key]) => `${column === "blob_sha" ? "encode(i.blob_sha, 'hex')" : `i.${column}`} AS "${key}"`).join(",")}, ${msOf("i.created_at")} AS created_at`;
+const ITEM_FROM = "items i";
 const TENANT = "qm_tenant_id()";
 const LIST_COLUMNS = `s.id, s.type, s.scope_id, s.thread_ref, s.surface, s.created_at, s.title, s.channel_name,
-  s.forked_from_session_id, s.forked_from_title, s.fork_boundary_seq, s.parent_session_id`;
+  s.forked_from_session_id, s.forked_from_title, s.fork_boundary_seq, s.parent_session_id, s.origin, s.side_chat`;
 const USER_ACTIVITY = "COALESCE(s.last_user_activity, s.created_at)";
 const AUTOMATION_SURFACES = "('cron', 'webhook', 'loop')";
+const OWN_CHAT = (s: string): string =>
+  `${s}.parent_session_id IS NULL AND (${s}.surface IS NULL OR ${s}.surface NOT IN ${AUTOMATION_SURFACES})`;
 
-const LAST_USER_ACTIVITY_BACKFILL_SQL = `DO $last_user_activity_backfill$
-DECLARE
-  batch text[];
-  after text := '';
-BEGIN
-  LOOP
-    SELECT array_agg(id ORDER BY id) INTO batch
-      FROM (SELECT id FROM sessions WHERE id > after ORDER BY id LIMIT 2000) candidates;
-    EXIT WHEN batch IS NULL;
-    WITH latest AS MATERIALIZED (
-      SELECT b.id, (SELECT ${msOf("MAX(e.created_at)")} FROM items e
-                     WHERE e.tenant_id = ${TENANT} AND e.session_id = b.id AND e.kind IN ${USER_KINDS}) AS at
-        FROM unnest(batch) AS b(id))
-    UPDATE sessions s
-       SET last_user_activity = latest.at
-      FROM latest
-     WHERE s.id = latest.id AND latest.at IS NOT NULL
-       AND (s.last_user_activity IS NULL OR s.last_user_activity < latest.at);
-    after := batch[cardinality(batch)];
-    COMMIT;
-    PERFORM pg_sleep(0.1);
-  END LOOP;
-END $last_user_activity_backfill$`;
 const tsOf = (ms: string): string => `to_timestamp((${ms})::double precision / 1000)`;
 
 function rowToSpendRow(r: Record<string, unknown>): SpendRow {
@@ -254,18 +193,15 @@ function rowToSpendRow(r: Record<string, unknown>): SpendRow {
 
 const LAST_ACTIVITY_DEBOUNCE_MS = 60_000;
 const SEARCH_TIMEOUT_MS = 10_000;
-const SPEND_INDEXABLE = `(spend_usage_json(usage_json) IS NOT NULL
-  AND octet_length(session_id) + octet_length(model) + octet_length(usage_json) <= 2000)`;
 
 const ADMIN_READ_TIMEOUT_MS = 10_000;
 const FIRST_PREVIEW_LEN = 160;
 const LAST_PREVIEW_LEN = 100;
 
-const storedPreview = (payload: unknown, maxLen: number): string => pgTextSafe(userMessagePreview(payload, maxLen));
+const storedPreview = (item: Item, maxLen: number): string => pgTextSafe(userMessagePreview(item.text ?? "", maxLen));
 
 export function createPostgresSessionStore(connectionString: string, opts: StoreOptions = {}): SessionStore {
   const now = opts.now ?? (() => Date.now());
-  const leaseTtlMs = opts.leaseTtlMs ?? 5 * 60_000;
 
   const userTurn = (col: string): string =>
     `${col}.kind IN ${USER_KINDS} AND NOT (${col}.body @> '{"overheard":true}')`;
@@ -335,10 +271,13 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
   const participantScopes = async (principalId: string): Promise<ParticipantScope[]> => {
     const rows = await q(
       `SELECT s.scope_id, MAX(s.channel_name) AS channel_name,
-              COUNT(*) FILTER (WHERE ${HAS_CONTENT}) AS session_count,
-              MAX(${USER_ACTIVITY}) FILTER (WHERE ${HAS_CONTENT}) AS last_activity
-         FROM sessions s
-         JOIN participants p ON p.session_id = s.id
+              COUNT(*) FILTER (WHERE s.has_content) AS session_count,
+              MAX(s.activity) FILTER (WHERE s.has_content) AS last_activity
+         FROM participants p
+        CROSS JOIN LATERAL (
+          SELECT s.scope_id, s.channel_name, ${USER_ACTIVITY} AS activity, ${HAS_CONTENT} AS has_content
+            FROM sessions s WHERE s.id = p.session_id OFFSET 0
+        ) s
         WHERE p.principal_id = $1
         GROUP BY s.scope_id`,
       [principalId],
@@ -354,8 +293,8 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
     const params: unknown[] = [principalId];
     const where: string[] = [
       "p.principal_id = $1",
-      "s.parent_session_id IS NULL",
-      `(s.surface IS NULL OR s.surface NOT IN ${AUTOMATION_SURFACES})`,
+      OWN_CHAT("s"),
+      "(s.side_chat IS NULL OR s.side_chat->>'expanded' = 'true')",
       HAS_CONTENT,
     ];
     const param = (value: unknown): string => {
@@ -366,7 +305,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
     if (query.pinned !== undefined) where.push(`COALESCE(p.pinned, false) = ${param(query.pinned)}`);
     if (query.surface !== undefined) where.push(`s.surface = ${param(query.surface)}`);
     if (query.scopeId !== undefined) where.push(`s.scope_id = ${param(query.scopeId)}`);
-    if (query.sessionIds !== undefined) where.push(`s.id = ANY(${param([...query.sessionIds])}::text[])`);
+    if (query.sessionIds !== undefined) where.push(`p.session_id = ANY(${param([...query.sessionIds])}::text[])`);
     if (query.titleQuery?.trim()) {
       const pattern = param(likeContains(query.titleQuery.trim()));
       where.push(`(COALESCE(p.title, s.title) ILIKE ${pattern} OR s.channel_name ILIKE ${pattern})`);
@@ -376,7 +315,11 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
     const limit = Math.max(1, Math.min(Math.floor(query.limit), 200));
     const page = await q(
       `SELECT s.id, ${USER_ACTIVITY} AS activity
-         FROM participants p JOIN sessions s ON s.id = p.session_id
+         FROM participants p ${
+           query.scopeId === undefined
+             ? "CROSS JOIN LATERAL (SELECT * FROM sessions WHERE id = p.session_id OFFSET 0) s"
+             : "JOIN sessions s ON s.id = p.session_id"
+         }
         WHERE ${where.join(" AND ")}
         ORDER BY ${USER_ACTIVITY} DESC, s.id DESC
         LIMIT ${param(limit + 1)}`,
@@ -399,7 +342,8 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       `WITH RECURSIVE tree(id, root_id, thread_ref) AS (
          SELECT id, parent_session_id, thread_ref FROM sessions WHERE parent_session_id = ANY($1::text[])
          UNION
-         SELECT s.id, t.root_id, s.thread_ref FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+         SELECT c.id, t.root_id, c.thread_ref FROM tree t
+           CROSS JOIN LATERAL (SELECT id, thread_ref FROM sessions WHERE parent_session_id = t.id OFFSET 0) c
        )
        SELECT id, root_id, thread_ref FROM tree`,
       [[...rootIds]],
@@ -414,19 +358,20 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
   const hasOrigin = (alias: string, origin: SessionOrigin): string => `${alias}.origin = '${origin}'`;
   const originFilterClause = (alias: string, origin: SessionOriginFilter): string =>
     origin === "other_background" ? `${alias}.origin NOT IN ('conversation', 'cron')` : hasOrigin(alias, origin);
-  const spendSql = `WITH RECURSIVE ancestry AS (
+  const ancestry = (seed: string): string => `ancestry AS (
            SELECT s.id AS session_id, s.parent_session_id, s.origin AS origin, s.origin_id AS cron_id,
                   ARRAY[s.id] AS path
              FROM sessions s
-            WHERE s.parent_session_id IS NOT NULL AND s.origin = 'conversation'
-              AND EXISTS (SELECT 1 FROM session_llm_requests r
-                           WHERE r.session_id = s.id AND r.created_at >= $1 AND r.created_at < $2
-                             AND r.usage_json IS NOT NULL)
+            WHERE ${seed}
            UNION ALL
            SELECT a.session_id, p.parent_session_id, p.origin, p.origin_id, a.path || p.id
              FROM ancestry a JOIN sessions p ON p.id = a.parent_session_id
             WHERE a.origin = 'conversation' AND NOT p.id = ANY(a.path) AND cardinality(a.path) < 64
-         ), origins AS (
+         )`;
+  const spendSql = `WITH RECURSIVE ${ancestry(`s.parent_session_id IS NOT NULL AND s.origin = 'conversation'
+              AND EXISTS (SELECT 1 FROM session_llm_requests r
+                           WHERE r.session_id = s.id AND r.created_at >= $1 AND r.created_at < $2
+                             AND r.usage_json IS NOT NULL)`)}, origins AS (
            SELECT DISTINCT ON (session_id) session_id, origin, cron_id
              FROM ancestry ORDER BY session_id, cardinality(path) DESC
          ), rollup AS MATERIALIZED (
@@ -466,644 +411,30 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
          )
          SELECT * FROM rollup ORDER BY day, scope_id, origin, cron_id, model`;
 
-  const { pool, q, query } = createPgPool(
-    connectionString,
-    [
-      ...DIRECTORY_MIGRATIONS,
-      {
-        id: "sessions/store/0001",
-        expectedChecksum: "cf56c9f6488806677a229698193ef6dd7cb74300c343bdb1930c17702c5ccf2f",
-        statements: [
-          `CREATE OR REPLACE FUNCTION safe_json(t text) RETURNS json
-        LANGUAGE plpgsql IMMUTABLE PARALLEL UNSAFE AS $safe_json$
-        BEGIN RETURN t::json; EXCEPTION WHEN others THEN RETURN NULL; END $safe_json$`,
-          `DO $safe_jsonb_parallel$
-        BEGIN
-          IF to_regprocedure('safe_jsonb(text)') IS NOT NULL THEN
-            ALTER FUNCTION safe_jsonb(text) PARALLEL UNSAFE;
-          END IF;
-        END $safe_jsonb_parallel$`,
-          `CREATE TABLE IF NOT EXISTS sessions(
-        id TEXT PRIMARY KEY, type TEXT NOT NULL, scope_id TEXT NOT NULL,
-        thread_ref TEXT UNIQUE NOT NULL, created_at BIGINT NOT NULL, title TEXT, channel_name TEXT
-      )`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS channel_name TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS surface TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_activity BIGINT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS messages INT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS turns INT`,
-          `CREATE TABLE IF NOT EXISTS session_entries(
-        session_id TEXT NOT NULL, seq INT NOT NULL, parent_seq INT,
-        type TEXT NOT NULL, payload TEXT, scope_label TEXT NOT NULL, created_at BIGINT NOT NULL,
-        PRIMARY KEY(session_id, seq)
-      )`,
-          `CREATE TABLE IF NOT EXISTS participants(
-        session_id TEXT NOT NULL, principal_id TEXT NOT NULL,
-        valid_from BIGINT NOT NULL, valid_to BIGINT,
-        valid_from_seq INT, valid_to_seq INT,
-        title TEXT, archived BOOLEAN NOT NULL DEFAULT FALSE,
-        PRIMARY KEY(session_id, principal_id)
-      )`,
-          `CREATE TABLE IF NOT EXISTS session_leases(
-        session_id TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at BIGINT NOT NULL
-      )`,
-          `ALTER TABLE session_leases ADD COLUMN IF NOT EXISTS holder TEXT`,
-          `ALTER TABLE session_leases ADD COLUMN IF NOT EXISTS acquired_at BIGINT`,
-          `CREATE TABLE IF NOT EXISTS session_tape(
-        session_id TEXT NOT NULL, seq INT NOT NULL,
-        kind TEXT NOT NULL, harness TEXT, payload TEXT NOT NULL, scope_label TEXT NOT NULL,
-        bare_text TEXT, ts TEXT, change_time TEXT, hidden BOOLEAN, overheard BOOLEAN, author TEXT,
-        entry_seq INT, covers_entry_seq INT, created_at BIGINT NOT NULL,
-        PRIMARY KEY(session_id, seq)
-      )`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS title TEXT`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS color TEXT`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS valid_from_seq INT`,
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS valid_to_seq INT`,
-          `UPDATE participants p SET valid_from = 0, valid_from_seq = 0
-        FROM sessions s
-       WHERE s.id = p.session_id
-         AND s.scope_id LIKE 'group:web-project-%'
-         AND p.valid_to IS NULL
-         AND (p.valid_from_seq IS DISTINCT FROM 0 OR p.valid_from <> 0)`,
-          `UPDATE participants p SET title = NULL
-        FROM sessions s
-       WHERE s.id = p.session_id
-         AND s.scope_id LIKE 'group:web-project-%'
-         AND p.valid_to IS NULL
-         AND p.title = ''`,
-          `CREATE TABLE IF NOT EXISTS session_llm_requests(
-        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_seq INT,
-        step INT NOT NULL, model TEXT NOT NULL, scope_label TEXT NOT NULL,
-        request TEXT NOT NULL, truncated BOOLEAN NOT NULL DEFAULT FALSE, created_at BIGINT NOT NULL
-      )`,
-          `CREATE INDEX IF NOT EXISTS session_llm_requests_by_session
-        ON session_llm_requests(session_id, created_at, step)`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS ttft_ms INT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS duration_ms INT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS step_gap_ms INT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS tool_wall_json TEXT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS usage_json TEXT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS transport_json TEXT`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS gap_phases_json TEXT`,
-          `CREATE INDEX IF NOT EXISTS sessions_by_scope ON sessions(scope_id, created_at DESC)`,
-          `CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions((COALESCE(last_activity, created_at)) DESC, id DESC)`,
-          `CREATE INDEX IF NOT EXISTS sessions_by_scope_activity
-        ON sessions(scope_id, (COALESCE(last_activity, created_at)) DESC, id DESC)`,
-          `CREATE INDEX IF NOT EXISTS session_entries_user_ts ON session_entries(created_at) WHERE type = 'user'`,
-          `CREATE INDEX IF NOT EXISTS session_entries_session_created ON session_entries(session_id, created_at DESC)`,
-          `DELETE FROM session_entries WHERE session_id IN (SELECT id FROM sessions WHERE type IN ('channel','group') AND thread_ref ~ '^[a-z0-9_]+/[^:/]+$')`,
-          `DELETE FROM participants WHERE session_id IN (SELECT id FROM sessions WHERE type IN ('channel','group') AND thread_ref ~ '^[a-z0-9_]+/[^:/]+$')`,
-          `DELETE FROM session_leases WHERE session_id IN (SELECT id FROM sessions WHERE type IN ('channel','group') AND thread_ref ~ '^[a-z0-9_]+/[^:/]+$')`,
-          `DELETE FROM session_llm_requests WHERE session_id IN (SELECT id FROM sessions WHERE type IN ('channel','group') AND thread_ref ~ '^[a-z0-9_]+/[^:/]+$')`,
-          `DELETE FROM sessions WHERE type IN ('channel','group') AND thread_ref ~ '^[a-z0-9_]+/[^:/]+$'`,
-        ],
-      },
-      {
-        id: "sessions/store/0002",
-        expectedChecksum: "ca9877865861adf81cfb433750327462aedcfa1e60d4e87a7845d1a77f64c2ec",
-        statements: [
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS forked_from_session_id TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS forked_from_title TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS fork_boundary_seq INT`,
-          `DO $$ BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'sessions_fork_provenance_pair') THEN
-          ALTER TABLE sessions ADD CONSTRAINT sessions_fork_provenance_pair
-          CHECK ((forked_from_session_id IS NULL) = (fork_boundary_seq IS NULL)) NOT VALID;
-        END IF;
-      END $$`,
-          `ALTER TABLE session_llm_requests ALTER COLUMN request DROP NOT NULL`,
-          `ALTER TABLE session_llm_requests ADD COLUMN IF NOT EXISTS prompt_hash TEXT`,
-          `CREATE TABLE IF NOT EXISTS llm_prompt_envelopes(
-        hash TEXT PRIMARY KEY, body TEXT NOT NULL, created_at BIGINT NOT NULL
-      )`,
-        ],
-      },
-      {
-        id: "sessions/store/0003",
-        expectedChecksum: "fd77efdccf169dee81da809a54313be30a0aaf92cdea4f6c33e34555bb2396c8",
-        statements: [
-          `CREATE OR REPLACE FUNCTION entry_search_text(payload text) RETURNS text
-        LANGUAGE plpgsql IMMUTABLE PARALLEL UNSAFE AS $entry_search_text$
-        DECLARE j json;
-        BEGIN
-          j := replace(payload, '\\u0000', '')::json;
-          RETURN CASE WHEN json_typeof(j -> 'text') = 'string' THEN j ->> 'text'
-                      WHEN json_typeof(j) = 'string' THEN j #>> '{}'
-                      ELSE NULL END;
-        EXCEPTION WHEN others THEN RETURN NULL;
-        END $entry_search_text$`,
-          `CREATE INDEX IF NOT EXISTS session_entries_search_fts
-        ON session_entries USING GIN (to_tsvector('simple', COALESCE(entry_search_text(payload), '')))
-        WHERE type IN ('user', 'assistant', 'text')`,
-        ],
-      },
-      {
-        id: "sessions/store/0004",
-        expectedChecksum: "856cc6940c934b59e37d511271630f77d72b235c92ab0e2e2085207d15750a75",
-        statements: [
-          `CREATE TABLE IF NOT EXISTS session_pins(
-        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, text TEXT, entry_seq INT,
-        added_by TEXT NOT NULL, created_at BIGINT NOT NULL
-      )`,
-          `CREATE INDEX IF NOT EXISTS session_pins_by_session ON session_pins(session_id, created_at)`,
-        ],
-      },
-      {
-        id: "sessions/store/0005",
-        expectedChecksum: "4b0824aa4311df8c66b57b16f331e9dcf3dfc8d11c112a000d83f46b1fba1bd0",
-        statements: [
-          `CREATE INDEX IF NOT EXISTS session_entries_user_attributed
-        ON session_entries(session_id, created_at, seq)
-        WHERE type = 'user' AND (payload IS NULL OR payload NOT LIKE '%"overheard":true%')`,
-        ],
-      },
-      {
-        id: "sessions/store/0006",
-        expectedChecksum: "57037691db0c87e9eeb28927758ae35e426eb8a8b7f7b5b8440bb08817f39203",
-        statements: [
-          `ALTER FUNCTION entry_search_text(text) PARALLEL SAFE`,
-          `ALTER TABLE session_entries ADD COLUMN IF NOT EXISTS search_tsv tsvector
-        GENERATED ALWAYS AS (to_tsvector('simple', COALESCE(entry_search_text(payload), ''))) STORED`,
-          `CREATE INDEX IF NOT EXISTS session_entries_search_tsv
-        ON session_entries USING GIN (search_tsv)
-        WHERE type IN ('user', 'assistant', 'text')`,
-          `DROP INDEX IF EXISTS session_entries_search_fts`,
-        ],
-      },
-      {
-        id: "sessions/store/0007",
-        expectedChecksum: "8322f0c560da60399baf59f0364e8125e836384cd8b4d9795bd1c114d4d7d514",
-        statements: [`ALTER TABLE session_tape ADD COLUMN IF NOT EXISTS attachments TEXT`],
-      },
-      {
-        id: "sessions/store/0008",
-        expectedChecksum: "4b32bec77fa021de97736856a70a45bf1e51e59e574987e0d044fe748ec4cf58",
-        statements: [
-          `ALTER TABLE session_tape ADD COLUMN IF NOT EXISTS display TEXT`,
-          `ALTER TABLE session_tape ADD COLUMN IF NOT EXISTS security_tainted BOOLEAN`,
-          `ALTER TABLE session_tape ADD COLUMN IF NOT EXISTS entry_created_at BIGINT`,
-        ],
-      },
-      {
-        id: "sessions/store/0009",
-        expectedChecksum: "40558264e0589a236a8a5a688a42eb49acf8a774371b9e1c6a3e5e0a84065c7d",
-        statements: [
-          `CREATE TABLE IF NOT EXISTS session_entry_search(
-        session_id TEXT NOT NULL, seq INT NOT NULL, type TEXT NOT NULL,
-        author TEXT, text TEXT NOT NULL, created_at BIGINT NOT NULL,
-        search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED,
-        PRIMARY KEY(session_id, seq)
-      )`,
-          `CREATE INDEX IF NOT EXISTS session_entry_search_tsv
-        ON session_entry_search USING GIN (search_tsv)`,
-        ],
-      },
-      {
-        id: "sessions/store/0010",
-        expectedChecksum: "29832445f9d3bfaf0d97f11b2748a1ca533ff57c6f4bd96c594e83a6ab4f7c9a",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `DROP INDEX IF EXISTS sessions_by_activity`,
-          `ALTER TABLE sessions SET (fillfactor = 70)`,
-        ],
-      },
-      {
-        id: "sessions/store/0011",
-        expectedChecksum: "be590472124ab471453cfbbd7d3c1a0c57f792c97704707fba3682f4183f870d",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS origin TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS origin_id TEXT`,
-        ],
-      },
-      {
-        id: "sessions/store/0012",
-        expectedChecksum: "6f52591c733daffdda7aca112ad5a21cfec5c0c36f97838d74b107a79b7100bf",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `CREATE INDEX IF NOT EXISTS session_llm_requests_screens
-        ON session_llm_requests(created_at DESC) WHERE step = -1`,
-        ],
-      },
-      {
-        id: "sessions/store/0013",
-        expectedChecksum: "86c8d0eff24f8f2deab4f33eccff6d0206b3a9a64943a812eec0965203dd5262",
-        statements: [
-          `CREATE EXTENSION IF NOT EXISTS btree_gin`,
-          `CREATE INDEX IF NOT EXISTS session_entries_session_search_tsv
-        ON session_entries USING GIN (session_id, search_tsv)
-        WHERE type IN ('user', 'assistant', 'text')`,
-          `CREATE INDEX IF NOT EXISTS session_entry_search_session_tsv
-        ON session_entry_search USING GIN (session_id, search_tsv)`,
-        ],
-      },
-      {
-        id: "sessions/store/0014-search-write-through-v1",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `CREATE OR REPLACE FUNCTION sync_session_entry_search() RETURNS trigger
-           LANGUAGE plpgsql AS $sync_session_entry_search$
-           DECLARE body text;
-           BEGIN
-             IF TG_OP = 'DELETE' THEN
-               DELETE FROM session_entry_search WHERE session_id = OLD.session_id AND seq = OLD.seq;
-               RETURN OLD;
-             END IF;
-             IF TG_OP = 'UPDATE' AND (OLD.session_id, OLD.seq) IS DISTINCT FROM (NEW.session_id, NEW.seq) THEN
-               DELETE FROM session_entry_search WHERE session_id = OLD.session_id AND seq = OLD.seq;
-             END IF;
-             IF NEW.type IN ('user', 'assistant', 'text') THEN
-               body := entry_search_text(NEW.payload);
-             END IF;
-             IF body IS NULL OR btrim(body) = '' THEN
-               DELETE FROM session_entry_search WHERE session_id = NEW.session_id AND seq = NEW.seq;
-             ELSE
-               INSERT INTO session_entry_search(session_id, seq, type, author, text, created_at)
-               VALUES (NEW.session_id, NEW.seq, NEW.type,
-                       CASE WHEN NEW.type = 'user' THEN
-                         (SELECT CASE WHEN json_typeof(j -> 'name') = 'string' THEN j ->> 'name' END
-                            FROM (SELECT safe_json(replace(NEW.payload, '\\u0000', '')) AS j) _) END,
-                       body, NEW.created_at)
-               ON CONFLICT (session_id, seq) DO UPDATE
-                 SET type = EXCLUDED.type, author = EXCLUDED.author, text = EXCLUDED.text,
-                     created_at = EXCLUDED.created_at;
-             END IF;
-             RETURN NEW;
-           END $sync_session_entry_search$`,
-          `CREATE TRIGGER session_entries_search_write_through
-           AFTER INSERT OR UPDATE OF payload, type, created_at, session_id, seq OR DELETE ON session_entries
-           FOR EACH ROW EXECUTE FUNCTION sync_session_entry_search()`,
-        ],
-      },
-      {
-        id: "sessions/store/0015-search-backfill-v1",
-        statements: [
-          `WITH missing AS MATERIALIZED (
-             SELECT e.session_id, e.seq, e.type,
-                    CASE WHEN e.type = 'user' THEN
-                      (SELECT CASE WHEN json_typeof(j -> 'name') = 'string' THEN j ->> 'name' END
-                         FROM (SELECT safe_json(replace(e.payload, '\\u0000', '')) AS j) _) END AS author,
-                    entry_search_text(e.payload) AS text, e.created_at
-               FROM session_entries e
-              WHERE e.type IN ('user', 'assistant', 'text')
-                AND NOT EXISTS (SELECT 1 FROM session_entry_search s WHERE s.session_id = e.session_id AND s.seq = e.seq)
-              FOR SHARE OF e
-           )
-           INSERT INTO session_entry_search(session_id, seq, type, author, text, created_at)
-           SELECT session_id, seq, type, author, text, created_at FROM missing
-            WHERE COALESCE(btrim(text), '') <> ''
-           ON CONFLICT (session_id, seq) DO NOTHING`,
-        ],
-      },
-      {
-        id: "sessions/store/0016-tape-source-role",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `ALTER TABLE session_tape ADD COLUMN IF NOT EXISTS source_role TEXT`,
-        ],
-      },
-      {
-        id: "sessions/store/0017-transcript-entries",
-        statements: [
-          `CREATE INDEX IF NOT EXISTS session_tape_transcript_entries
-           ON session_tape(session_id, entry_seq DESC, seq DESC)
-           WHERE kind = 'annotation' AND safe_json(payload)->>'event' = 'transcript_entry'`,
-          `CREATE OR REPLACE VIEW session_transcript_entries AS
-           SELECT DISTINCT ON (session_id, entry_seq)
-             session_id, entry_seq AS seq,
-             (safe_json(payload)->'entry'->>'parentSeq')::int AS parent_seq,
-             safe_json(payload)->'entry'->>'type' AS type,
-             (safe_json(payload)->'entry'->'payload')::text AS payload,
-             scope_label,
-             (safe_json(payload)->'entry'->>'at')::bigint AS created_at
-           FROM session_tape t
-           WHERE kind = 'annotation' AND safe_json(payload)->>'event' = 'transcript_entry'
-           ORDER BY t.session_id, t.entry_seq DESC, t.seq DESC`,
-        ],
-      },
-      {
-        id: "sessions/store/0017-subagent-parentage",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS parent_session_id TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS spawn_meta TEXT`,
-          `CREATE INDEX IF NOT EXISTS idx_sessions_parent_session_id
-             ON sessions(parent_session_id) WHERE parent_session_id IS NOT NULL`,
-        ],
-      },
-      {
-        id: "sessions/store/0016-status",
-        statements: ["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS status JSONB"],
-      },
-      {
-        id: "sessions/store/0018-llm-requests-created-at",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `CREATE INDEX IF NOT EXISTS session_llm_requests_created_at
-        ON session_llm_requests(created_at)`,
-        ],
-      },
-      {
-        id: "sessions/store/0019-participant-activity-indexes",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS participants_by_principal
-             ON participants(principal_id, session_id)`,
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS session_entries_user_activity
-             ON session_entries(session_id, created_at DESC) WHERE type = 'user'`,
-        ],
-      },
-      {
-        id: "sessions/store/0020-spend-usage-json",
-        statements: [
-          `CREATE OR REPLACE FUNCTION spend_usage_json(t text) RETURNS jsonb
-             LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $spend_usage_json$
-             SELECT CASE WHEN pg_input_is_valid(j ->> 'costUsd', 'double precision') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'input', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'output', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'cacheRead', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'cacheWrite', 'bigint') IS NOT FALSE THEN j END
-               FROM (SELECT CASE WHEN pg_input_is_valid(t, 'jsonb') THEN t::jsonb END AS j OFFSET 0) parsed
-             $spend_usage_json$`,
-        ],
-      },
-      {
-        id: "sessions/store/0020-spend-usage-json-size",
-        statements: [
-          `CREATE OR REPLACE FUNCTION spend_usage_json(t text) RETURNS jsonb
-             LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $spend_usage_json$
-             SELECT CASE WHEN pg_input_is_valid(j ->> 'costUsd', 'double precision') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'input', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'output', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'cacheRead', 'bigint') IS NOT FALSE
-                          AND pg_input_is_valid(j ->> 'cacheWrite', 'bigint') IS NOT FALSE THEN j END
-               FROM (SELECT CASE WHEN octet_length(t) > 2000 THEN NULL
-                                 WHEN pg_input_is_valid(t, 'jsonb') THEN t::jsonb END AS j OFFSET 0) parsed
-             $spend_usage_json$`,
-        ],
-      },
-      {
-        id: "sessions/store/0020-spend-usage-json-size-plpgsql",
-        statements: [
-          `CREATE OR REPLACE FUNCTION spend_usage_json(t text) RETURNS jsonb
-             LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $spend_usage_json$
-             DECLARE j jsonb;
-             BEGIN
-               IF t IS NULL OR octet_length(t) > 2000 OR NOT pg_input_is_valid(t, 'jsonb') THEN
-                 RETURN NULL;
-               END IF;
-               j := t::jsonb;
-               IF pg_input_is_valid(j ->> 'costUsd', 'double precision') IS NOT FALSE
-                  AND pg_input_is_valid(j ->> 'input', 'bigint') IS NOT FALSE
-                  AND pg_input_is_valid(j ->> 'output', 'bigint') IS NOT FALSE
-                  AND pg_input_is_valid(j ->> 'cacheRead', 'bigint') IS NOT FALSE
-                  AND pg_input_is_valid(j ->> 'cacheWrite', 'bigint') IS NOT FALSE THEN
-                 RETURN j;
-               END IF;
-               RETURN NULL;
-             END
-             $spend_usage_json$`,
-        ],
-      },
-      {
-        id: "sessions/store/0021-spend-covering-index",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS session_llm_requests_spend
-             ON session_llm_requests(created_at,
-               ((spend_usage_json(usage_json) ->> 'costUsd')::double precision),
-               ((spend_usage_json(usage_json) ->> 'input')::bigint),
-               ((spend_usage_json(usage_json) ->> 'output')::bigint),
-               ((spend_usage_json(usage_json) ->> 'cacheRead')::bigint),
-               ((spend_usage_json(usage_json) ->> 'cacheWrite')::bigint))
-             INCLUDE (session_id, model, usage_json)
-             WHERE usage_json IS NOT NULL AND ${SPEND_INDEXABLE}`,
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS session_llm_requests_spend_wide
-             ON session_llm_requests(created_at)
-             WHERE usage_json IS NOT NULL AND NOT ${SPEND_INDEXABLE}`,
-        ],
-      },
-      {
-        id: "sessions/store/0022-spend-days",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `CREATE TABLE session_spend_days(day BIGINT PRIMARY KEY, rows JSONB NOT NULL, updated_at BIGINT NOT NULL)`,
-          `CREATE TABLE session_spend_dirty(
-             day BIGINT, session_id TEXT, writer xid8 NOT NULL DEFAULT pg_current_xact_id(),
-             UNIQUE(day, writer), CHECK (num_nonnulls(day, session_id) = 1)
-           )`,
-          `CREATE OR REPLACE FUNCTION invalidate_request_spend() RETURNS trigger LANGUAGE plpgsql AS $invalidate_request_spend$
-           BEGIN
-             INSERT INTO session_spend_dirty(day)
-             SELECT DISTINCT floor(at::numeric / 86400000)::bigint
-               FROM (VALUES
-                 (CASE WHEN TG_OP <> 'INSERT' AND OLD.usage_json IS NOT NULL THEN OLD.created_at END),
-                 (CASE WHEN TG_OP <> 'DELETE' AND NEW.usage_json IS NOT NULL THEN NEW.created_at END)
-               ) changed(at) WHERE at IS NOT NULL
-             ON CONFLICT DO NOTHING;
-             RETURN NULL;
-           END $invalidate_request_spend$`,
-          `CREATE TRIGGER session_llm_requests_spend_dirty
-           AFTER INSERT OR UPDATE OF created_at, session_id, model, usage_json OR DELETE ON session_llm_requests
-           FOR EACH ROW EXECUTE FUNCTION invalidate_request_spend()`,
-          `CREATE OR REPLACE FUNCTION invalidate_session_spend() RETURNS trigger LANGUAGE plpgsql AS $invalidate_session_spend$
-           BEGIN
-             IF TG_OP = 'UPDATE' AND ROW(OLD.id, OLD.scope_id, OLD.origin, OLD.thread_ref, OLD.parent_session_id)
-                  IS NOT DISTINCT FROM ROW(NEW.id, NEW.scope_id, NEW.origin, NEW.thread_ref, NEW.parent_session_id) THEN
-               RETURN NULL;
-             END IF;
-             INSERT INTO session_spend_dirty(session_id)
-             SELECT DISTINCT id FROM (VALUES (OLD.id), (NEW.id)) changed(id) WHERE id IS NOT NULL;
-             RETURN NULL;
-           END $invalidate_session_spend$`,
-          `CREATE TRIGGER sessions_spend_dirty
-           AFTER INSERT OR UPDATE OF id, scope_id, origin, thread_ref, parent_session_id OR DELETE ON sessions
-           FOR EACH ROW EXECUTE FUNCTION invalidate_session_spend()`,
-        ],
-      },
-      {
-        id: "sessions/store/0023-spend-days-backfill",
-        statements: [
-          `INSERT INTO session_spend_dirty(day)
-           SELECT DISTINCT floor(created_at::numeric / 86400000)::bigint
-             FROM session_llm_requests WHERE usage_json IS NOT NULL
-           ON CONFLICT DO NOTHING`,
-        ],
-      },
-      {
-        id: "sessions/store/0024-user-previews",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS first_user_preview TEXT`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_preview TEXT`,
-        ],
-      },
-      {
-        id: "sessions/store/0025-org-activity-index",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_by_activity
-             ON sessions((COALESCE(last_activity, created_at)) DESC, id DESC)`,
-        ],
-      },
-      {
-        id: "sessions/store/0026-participant-read-at",
-        statements: [
-          `ALTER TABLE participants ADD COLUMN IF NOT EXISTS read_at BIGINT`,
-          `UPDATE participants SET read_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint WHERE read_at IS NULL`,
-          `ALTER TABLE sessions DROP COLUMN IF EXISTS status`,
-        ],
-      },
-      {
-        id: "sessions/store/0027-agent-reply-index",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS session_entries_agent_reply
-             ON session_entries(session_id, created_at DESC) WHERE type IN ('assistant', 'delivery')`,
-        ],
-      },
-      {
-        id: "sessions/store/0028-drop-run-tasks",
-        statements: [`DROP TABLE IF EXISTS task_events`, `DROP TABLE IF EXISTS tasks`],
-      },
-      ...LEGACY_TAPE_MIGRATIONS,
-      {
-        id: "sessions/store/0032-session-goals",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `CREATE TABLE IF NOT EXISTS session_goals(
-             session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-             objective TEXT NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'complete', 'cancelled')),
-             floor JSONB,
-             token_cap BIGINT,
-             tokens_used BIGINT NOT NULL DEFAULT 0,
-             active_ms BIGINT,
-             active_since TIMESTAMPTZ,
-             completion_note TEXT,
-             cancel_note TEXT,
-             governor JSONB,
-             pause_reason TEXT,
-             created_at TIMESTAMPTZ NOT NULL,
-             updated_at TIMESTAMPTZ NOT NULL
-           )`,
-        ],
-      },
-      {
-        id: "sessions/store/0033-client-tools",
-        statements: [`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS client_tools JSONB`],
-      },
-      {
-        id: "sessions/store/0034-session-origin-backfill",
-        prepare: [SESSION_ORIGIN_BACKFILL_SQL],
-        statements: [],
-      },
-      ...ITEMS_CUTOVER_MIGRATIONS,
-      {
-        id: "sessions/store/0037-drop-legacy-history",
-        statements: [
-          `SET LOCAL lock_timeout = '60s'`,
-          `DROP TRIGGER IF EXISTS session_entry_search ON items`,
-          `DROP FUNCTION IF EXISTS sync_item_search(), sync_session_entry_search()`,
-          `DROP VIEW IF EXISTS session_transcript_entries`,
-          `DROP TABLE IF EXISTS session_entry_search, legacy_session_entries, session_entries, session_tape,
-             legacy_tape_steps, legacy_turn_runs, legacy_tape_steps_progress, legacy_tape_skipped,
-             legacy_tape_writes, legacy_prep_runs`,
-          `DROP PROCEDURE IF EXISTS prepare_legacy_tape_steps(INT)`,
-          `DROP FUNCTION IF EXISTS legacy_tape_written(), legacy_tape_steps_batch(TEXT[], BIGINT),
-             entry_search_text(text), items_copy_payload(text), items_copy_payload(jsonb)`,
-          `DROP SCHEMA IF EXISTS items_copy_ops CASCADE`,
-        ],
-      },
-      {
-        id: "sessions/store/0038-scoped-origin-pages",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_conversations_by_scope_activity
-        ON sessions(scope_id, (COALESCE(last_activity, created_at)) DESC, id DESC) WHERE origin = 'conversation'`,
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_other_background_by_scope_activity
-        ON sessions(scope_id, (COALESCE(last_activity, created_at)) DESC, id DESC) WHERE origin NOT IN ('conversation', 'cron')`,
-        ],
-      },
-      {
-        id: "sessions/store/0039-items-call-id-digest-index",
-        statements: [
-          `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_one_call_per_kind_digest
-        ON items(tenant_id, session_id, kind, md5(call_id)) WHERE call_id IS NOT NULL`,
-        ],
-      },
-      {
-        id: "sessions/store/0040-items-call-id-digest-swap",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `DROP INDEX IF EXISTS items_one_call_per_kind`,
-          `ALTER INDEX items_one_call_per_kind_digest RENAME TO items_one_call_per_kind`,
-        ],
-      },
-      {
-        id: "sessions/store/0041-drop-inline-llm-request",
-        statements: [
-          `SET LOCAL lock_timeout = '15s'`,
-          `ALTER TABLE session_llm_requests DROP COLUMN IF EXISTS request`,
-        ],
-      },
-      {
-        id: "sessions/store/0042-llm-prompt-envelopes-created-at",
-        statements: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS llm_prompt_envelopes_created_at
-             ON llm_prompt_envelopes(created_at)`,
-        ],
-      },
-      {
-        id: "sessions/store/0043-last-user-activity",
-        statements: [
-          `SET LOCAL lock_timeout = '3s'`,
-          `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_activity BIGINT`,
-        ],
-      },
-      {
-        id: "sessions/store/0044-last-user-activity-backfill",
-        prepare: [LAST_USER_ACTIVITY_BACKFILL_SQL],
-        statements: [],
-      },
-    ],
-    [
-      {
-        id: "sessions/maintenance/safe-jsonb-parallel",
-        statements: [
-          `DO $safe_jsonb_parallel$
-        BEGIN
-          IF to_regprocedure('safe_jsonb(text)') IS NOT NULL THEN
-            ALTER FUNCTION safe_jsonb(text) PARALLEL UNSAFE;
-          END IF;
-        END $safe_jsonb_parallel$`,
-        ],
-      },
-    ],
-  );
+  const { pool, q, query } = createPgPool(connectionString, [...DIRECTORY_MIGRATIONS, ...SESSION_MIGRATIONS]);
 
   const lockSession = (client: PoolClient, sessionId: string) =>
     client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [sessionId]);
 
-  const withLease = async <T>(lease: Lease, invalidMsg: string, fn: (client: PoolClient) => Promise<T>): Promise<T> =>
+  const withSessionLock = async <T>(writer: SessionWriter, fn: (client: PoolClient) => Promise<T>): Promise<T> =>
     withPgTransaction(await pool(), async (client) => {
-      await lockSession(client, lease.sessionId);
-      const held = await client.query("SELECT token, expires_at FROM session_leases WHERE session_id = $1 FOR UPDATE", [
-        lease.sessionId,
-      ]);
-      if (held.rows[0]?.token !== lease.token || Number(held.rows[0]!.expires_at) <= now()) throw new Error(invalidMsg);
-      await client.query("UPDATE session_leases SET expires_at = $2 WHERE session_id = $1", [
-        lease.sessionId,
-        now() + leaseTtlMs,
-      ]);
+      await lockSession(client, writer.sessionId);
+      if (writer.turnId && writer.runLeaseToken) {
+        const held = await client.query(
+          "SELECT 1 FROM runs WHERE id = $1 AND lease_token = $2 AND status = 'running' FOR SHARE",
+          [writer.turnId, writer.runLeaseToken],
+        );
+        if (!held.rowCount) throw new Error(`run ${writer.turnId} no longer holds its claim; write refused`);
+      }
       return fn(client);
     });
 
-  const insertEntries = async (
+  const insertItems = async (
     client: PoolClient,
     sessionId: string,
-    entries: readonly NewEntry[],
+    entries: readonly NewItem[],
     turnId?: string,
-  ): Promise<SessionEntry[]> => {
+  ): Promise<Item[]> => {
     if (!entries.length) return [];
     const max = await client.query(
       `SELECT GREATEST(
@@ -1113,42 +444,44 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
     );
     const startSeq = Number(max.rows[0]!.n);
     const createdAt = now();
-    const items = entries.map((entry, index) => {
-      const seq = startSeq + index;
-      const item = itemFromEntry(entry.type, JSON.parse(jsonbSafeStringify(entry.payload ?? null)), {
-        turnId: turnId ?? null,
-        author: entry.author ?? null,
-      });
-      return {
-        ...item,
-        seq,
-        scopeLabel: entry.scopeLabel as ScopeId,
-      };
-    });
-    for (const item of items) {
-      if (item.kind !== "Retraction" || typeof item.body.ts !== "string") continue;
-      const inBatch = items.findLast(
-        (other) => other.seq < item.seq && other.kind === "UserMessage" && other.externalId === item.body.ts,
-      );
-      const {
-        rows: [prior],
-      } = await client.query(
-        `SELECT max(seq) AS seq FROM items WHERE tenant_id=${TENANT} AND session_id=$1 AND external_id=$2 AND seq<$3`,
-        [sessionId, item.body.ts, item.seq],
-      );
-      item.targetSeq = inBatch?.seq ?? (prior.seq == null ? null : Number(prior.seq));
-    }
-    const full = items.map((item) => entryFromItem({ sessionId, createdAt, ...item }));
-    const userTurns = full.filter((entry) => entry.type === "user" && !isOverheardEntry(entry));
+    const items = entries.map((entry, index) =>
+      storedItem(JSON.parse(jsonbStringify(entry)) as NewItem, { sessionId, seq: startSeq + index, createdAt, turnId }),
+    );
+    const userTurns = items.filter((item) => isUserItem(item) && item.body.overheard !== true);
     const firstUser = userTurns[0];
     const lastUser = userTurns[userTurns.length - 1];
     await client
       .query(
-        `INSERT INTO items(tenant_id, session_id, seq, ${ITEM_COLUMNS.map(([column]) => column).join(",")}, created_at)
-       SELECT ${TENANT}, $1, i.seq, ${ITEM_COLUMNS.map(([column, key]) => (column === "blob_sha" ? `decode(i."${key}", 'hex')` : `i."${key}"`)).join(",")}, ${tsOf("$3::bigint")}
-       FROM jsonb_to_recordset($2::jsonb) AS i(seq bigint, ${ITEM_COLUMNS.map(([, key, type]) => `"${key}" ${type}`).join(",")})
-       ORDER BY i.seq`,
-        [sessionId, jsonbStringify(items), createdAt],
+        `WITH inserted AS (
+           INSERT INTO items(tenant_id, session_id, seq, ${ITEM_COLUMNS.map(([column]) => column).join(",")}, created_at)
+           SELECT ${TENANT}, $1, i.seq, ${ITEM_COLUMNS.map(([column, key]) => (column === "blob_sha" ? `decode(i."${key}", 'hex')` : `i."${key}"`)).join(",")}, ${tsOf("$2::bigint")}
+           FROM jsonb_to_recordset($9::jsonb) AS i(seq bigint, ${ITEM_COLUMNS.map(([, key, type]) => `"${key}" ${type}`).join(",")})
+           ORDER BY i.seq)
+         UPDATE sessions
+            SET last_activity = CASE WHEN last_activity >= $2::bigint - ${LAST_ACTIVITY_DEBOUNCE_MS}
+                                     THEN last_activity
+                                     ELSE GREATEST(COALESCE(last_activity, 0), $2::bigint) END,
+                messages = $3,
+                turns = CASE WHEN turns IS NULL OR messages IS DISTINCT FROM $5
+                             THEN (SELECT COUNT(*) FROM items t WHERE t.tenant_id = ${TENANT} AND t.session_id = $1 AND ${userTurn("t")}) + $4
+                             ELSE turns + $4 END,
+                first_user_preview = CASE WHEN first_user_preview IS NULL AND turns = 0 AND messages = $5
+                                          THEN $6 ELSE first_user_preview END,
+                last_user_preview = COALESCE($7, last_user_preview),
+                last_user_activity = CASE WHEN $8::boolean THEN GREATEST(COALESCE(last_user_activity, 0), $2::bigint)
+                                          ELSE last_user_activity END
+          WHERE id = $1`,
+        [
+          sessionId,
+          createdAt,
+          startSeq + items.length,
+          userTurns.length,
+          startSeq,
+          firstUser ? storedPreview(firstUser, FIRST_PREVIEW_LEN) : null,
+          lastUser ? storedPreview(lastUser, LAST_PREVIEW_LEN) : null,
+          items.some(isUserItem),
+          jsonbStringify(items),
+        ],
       )
       .catch((err: unknown) => {
         const e = err as { code?: unknown; constraint?: unknown };
@@ -1159,38 +492,11 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
           { cause: err },
         );
       });
-    await client.query(
-      `UPDATE sessions
-          SET last_activity = CASE WHEN last_activity >= $2::bigint - ${LAST_ACTIVITY_DEBOUNCE_MS}
-                                   THEN last_activity
-                                   ELSE GREATEST(COALESCE(last_activity, 0), $2::bigint) END,
-              messages = $3,
-              turns = CASE WHEN turns IS NULL OR messages IS DISTINCT FROM $5
-                           THEN (SELECT COUNT(*) FROM items t WHERE t.tenant_id = ${TENANT} AND t.session_id = $1 AND ${userTurn("t")})
-                           ELSE turns + $4 END,
-              first_user_preview = CASE WHEN first_user_preview IS NULL AND turns = 0 AND messages = $5
-                                        THEN $6 ELSE first_user_preview END,
-              last_user_preview = COALESCE($7, last_user_preview),
-              last_user_activity = CASE WHEN $8::boolean THEN GREATEST(COALESCE(last_user_activity, 0), $2::bigint)
-                                        ELSE last_user_activity END
-        WHERE id = $1`,
-      [
-        sessionId,
-        createdAt,
-        startSeq + full.length,
-        userTurns.length,
-        startSeq,
-        firstUser ? storedPreview(firstUser.payload, FIRST_PREVIEW_LEN) : null,
-        lastUser ? storedPreview(lastUser.payload, LAST_PREVIEW_LEN) : null,
-        items.some((item) => USER_ITEM_KINDS.includes(item.kind)),
-      ],
-    );
-    return full;
+    return items;
   };
 
   return {
-    leaseTtlMs,
-    async getOrCreateByThread(threadRef, type, scopeId, channelName, surface, clientTools): Promise<Session> {
+    async getOrCreateByThread(threadRef, type, scopeId, channelName, surface, clientTools, facts): Promise<Session> {
       const heal = async (row: Record<string, unknown>): Promise<Session> => {
         const s = rowToSession(row);
         if (channelName && s.channelName !== channelName) {
@@ -1200,6 +506,17 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         if (surface && !s.surface) {
           await q("UPDATE sessions SET surface = $2 WHERE id = $1", [s.id, surface]);
           s.surface = surface;
+        }
+        if (facts?.surfaceBinding && !s.surfaceBinding) {
+          await q("UPDATE sessions SET slack_binding = $2::jsonb WHERE id = $1 AND slack_binding IS NULL", [
+            s.id,
+            JSON.stringify(facts.surfaceBinding),
+          ]);
+          s.surfaceBinding = facts.surfaceBinding;
+        }
+        if (facts?.context && canonicalJson(s.spawnMeta) !== canonicalJson(facts.context)) {
+          await q("UPDATE sessions SET spawn_meta = $2 WHERE id = $1", [s.id, JSON.stringify(facts.context)]);
+          s.spawnMeta = facts.context;
         }
         return s;
       };
@@ -1248,10 +565,33 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       await q("UPDATE sessions SET title = $2 WHERE id = $1", [sessionId, title]);
     },
 
+    async sideChatsOf(sessionId) {
+      const rows = await q(
+        `SELECT s.* FROM sessions s WHERE s.forked_from_session_id = $1 AND s.side_chat IS NOT NULL
+         AND EXISTS (SELECT 1 FROM items i WHERE i.tenant_id = ${TENANT} AND i.session_id = s.id
+           AND i.seq > s.fork_boundary_seq AND i.kind = 'UserMessage') ORDER BY s.created_at`,
+        [sessionId],
+      );
+      return rows.map(rowToSession);
+    },
+
+    async expandSideChat(sessionId) {
+      await q(
+        "UPDATE sessions SET side_chat = jsonb_set(side_chat, '{expanded}', 'true') WHERE id = $1 AND side_chat IS NOT NULL",
+        [sessionId],
+      );
+    },
+
     async updateForkProvenance(sessionId, provenance): Promise<void> {
       await q(
-        "UPDATE sessions SET forked_from_session_id = $2, forked_from_title = $3, fork_boundary_seq = $4 WHERE id = $1",
-        [sessionId, provenance.forkedFrom.sessionId, provenance.forkedFrom.title ?? null, provenance.forkBoundarySeq],
+        "UPDATE sessions SET forked_from_session_id = $2, forked_from_title = $3, fork_boundary_seq = $4, side_chat = $5 WHERE id = $1",
+        [
+          sessionId,
+          provenance.forkedFrom.sessionId,
+          provenance.forkedFrom.title ?? null,
+          provenance.forkBoundarySeq,
+          provenance.sideChat ? JSON.stringify(provenance.sideChat) : null,
+        ],
       );
     },
 
@@ -1263,6 +603,26 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       await q("UPDATE sessions SET spawn_meta = $2 WHERE id = $1", [sessionId, JSON.stringify(meta)]);
     },
 
+    async setRuntime(sessionId, runtime): Promise<void> {
+      await q("UPDATE sessions SET runtime = $2::jsonb WHERE id = $1 AND runtime IS DISTINCT FROM $2::jsonb", [
+        sessionId,
+        JSON.stringify(runtime),
+      ]);
+    },
+
+    async endedInFailure(sessionIds): Promise<Set<string>> {
+      if (!sessionIds.length) return new Set();
+      const rows = await q(
+        `SELECT ids.id FROM unnest($1::text[]) AS ids(id)
+         CROSS JOIN LATERAL (
+           SELECT kind FROM items WHERE tenant_id = ${TENANT} AND session_id = ids.id ORDER BY seq DESC LIMIT 1
+         ) last
+         WHERE last.kind = 'Error'`,
+        [[...new Set(sessionIds)]],
+      );
+      return new Set(rows.map((row) => row.id as string));
+    },
+
     async childrenOf(parentSessionId): Promise<Session[]> {
       const rows = await q("SELECT * FROM sessions WHERE parent_session_id = $1 ORDER BY created_at", [
         parentSessionId,
@@ -1270,79 +630,15 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return rows.map(rowToSession);
     },
 
-    async acquireLease(sessionId, holder): Promise<LeaseAttempt> {
-      const token = randomUUID();
-      const t = now();
-      return withPgTransaction(await pool(), async (client) => {
-        await lockSession(client, sessionId);
-        for (;;) {
-          const granted = await client.query(
-            `INSERT INTO session_leases(session_id, token, expires_at, holder, acquired_at)
-               SELECT $1, $2, $3, $5, $4 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1)
-             ON CONFLICT (session_id) DO UPDATE
-               SET token = $2, expires_at = $3, holder = $5, acquired_at = $4
-               WHERE session_leases.expires_at <= $4
-             RETURNING token`,
-            [sessionId, token, t + leaseTtlMs, t, holder ?? null],
-          );
-          if (granted.rows[0]) return { lease: { sessionId, token } };
-          const held = await client.query(
-            "SELECT expires_at, holder, acquired_at FROM session_leases WHERE session_id = $1",
-            [sessionId],
-          );
-          const row = held.rows[0];
-          if (row) {
-            return {
-              lease: null,
-              ...(row.holder != null ? { heldBy: row.holder as LeaseHolder } : {}),
-              ...(row.acquired_at != null ? { heldSince: Number(row.acquired_at) } : {}),
-              heldUntil: Number(row.expires_at),
-            };
-          }
-          const exists = await client.query("SELECT 1 FROM sessions WHERE id = $1", [sessionId]);
-          if (!exists.rows[0]) return { lease: null };
-        }
-      });
+    async append(writer: SessionWriter, item: NewItem): Promise<Item> {
+      return (await this.appendMany(writer, [item]))[0]!;
     },
 
-    async peekLease(sessionId): Promise<LeasePeek | null> {
-      const rows = await q("SELECT holder, expires_at FROM session_leases WHERE session_id = $1", [sessionId]);
-      const row = rows[0];
-      if (!row) return null;
-      return {
-        ...(row.holder != null ? { holder: row.holder as LeaseHolder } : {}),
-        heldUntil: Number(row.expires_at),
-      };
+    async appendMany(writer: SessionWriter, items: readonly NewItem[]): Promise<Item[]> {
+      return withSessionLock(writer, (client) => insertItems(client, writer.sessionId, items, writer.turnId));
     },
 
-    async renewLease(lease): Promise<boolean> {
-      const t = now();
-      const rows = await q(
-        "UPDATE session_leases SET expires_at = $3 WHERE session_id = $1 AND token = $2 AND expires_at > $4 RETURNING token",
-        [lease.sessionId, lease.token, t + leaseTtlMs, t],
-      );
-      return rows.length > 0;
-    },
-
-    async releaseLease(lease): Promise<void> {
-      await q("DELETE FROM session_leases WHERE session_id = $1 AND token = $2", [lease.sessionId, lease.token]);
-    },
-
-    async forceReleaseLease(sessionId): Promise<void> {
-      await q("DELETE FROM session_leases WHERE session_id = $1", [sessionId]);
-    },
-
-    async append(lease, entry: NewEntry): Promise<SessionEntry> {
-      return (await this.appendMany(lease, [entry]))[0]!;
-    },
-
-    async appendMany(lease, entries: readonly NewEntry[]): Promise<SessionEntry[]> {
-      return withLease(lease, "append without a valid session lease", (client) =>
-        insertEntries(client, lease.sessionId, entries, lease.turnId),
-      );
-    },
-
-    async countEntriesBefore(sessionId, beforeSeq, principalId) {
+    async countItemsBefore(sessionId, beforeSeq, principalId) {
       const rows =
         principalId === undefined
           ? await q(
@@ -1358,7 +654,19 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return Number(rows[0]?.n ?? 0);
     },
 
-    async latestEntrySeq(sessionId): Promise<number> {
+    async latestToolPurposes(turnIds) {
+      if (!turnIds.length) return new Map();
+      const rows = await q(
+        `SELECT DISTINCT ON (i.turn_id) i.turn_id::text AS turn_id, btrim(i.body->>'purpose') AS purpose FROM items i
+          WHERE i.tenant_id = ${TENANT} AND i.turn_id = ANY($1::uuid[]) AND i.kind = 'ToolCall'
+            AND btrim(i.body->>'purpose') <> ''
+          ORDER BY i.turn_id, i.seq DESC`,
+        [turnIds.map((id) => id.toLowerCase())],
+      );
+      return new Map(rows.map((r) => [r.turn_id as string, r.purpose as string]));
+    },
+
+    async latestItemSeq(sessionId): Promise<number> {
       const rows = await q(
         `SELECT COALESCE(MAX(seq), -1) AS n FROM items WHERE tenant_id = ${TENANT} AND session_id = $1`,
         [sessionId],
@@ -1374,9 +682,9 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return found;
     },
 
-    async setGoal(lease, goal, notices = []) {
-      await withLease(lease, "set goal without a valid session lease", async (client) => {
-        await insertEntries(client, lease.sessionId, notices, lease.turnId);
+    async setGoal(writer, goal, notices = []) {
+      await withSessionLock(writer, async (client) => {
+        await insertItems(client, writer.sessionId, notices, writer.turnId);
         await client.query(
           `INSERT INTO session_goals(session_id, objective, status, floor, token_cap, tokens_used, active_ms,
                                      active_since, completion_note, cancel_note, governor, pause_reason,
@@ -1389,7 +697,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
              cancel_note = EXCLUDED.cancel_note, governor = EXCLUDED.governor, pause_reason = EXCLUDED.pause_reason,
              created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
           [
-            lease.sessionId,
+            writer.sessionId,
             goal.objective,
             goal.status,
             goal.floor ? JSON.stringify(goal.floor) : null,
@@ -1417,9 +725,11 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return rows.length > 0;
     },
 
-    async getEntries(sessionId, opts?: GetEntriesOptions): Promise<SessionEntry[]> {
+    async getItems(sessionId, opts?: GetItemsOptions): Promise<Item[]> {
       const params: unknown[] = [sessionId, opts?.sinceSeq ?? 0];
       let sql = `SELECT ${ITEM_FIELDS} FROM ${ITEM_FROM} WHERE i.tenant_id = ${TENANT} AND i.session_id = $1 AND i.seq >= $2`;
+      if (opts?.messagesOnly)
+        sql += " AND i.kind IN ('UserMessage', 'SteeringMessage', 'AgentMessage') AND i.variant IS NULL";
       if (opts?.transcript) sql += ` AND ${transcriptItemPredicate("i")}`;
       if (opts?.beforeSeq !== undefined) {
         params.push(opts.beforeSeq);
@@ -1434,7 +744,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         params.push(opts.limit);
         sql += ` LIMIT $${params.length}`;
       }
-      return (await q(sql, params)).map(rowToEntry).reverse();
+      return (await q(sql, params)).map(rowToItem).reverse();
     },
 
     async getContextWindow(sessionId) {
@@ -1454,18 +764,18 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         `SELECT ${ITEM_FIELDS} FROM ${ITEM_FROM} WHERE i.tenant_id = ${TENANT} AND i.session_id = $1 AND i.seq >= $2 ORDER BY i.seq`,
         [sessionId, sinceSeq],
       );
-      return { entries: rows.map(rowToEntry), totalEntries: Number(meta[0]?.total ?? 0) };
+      return { items: rows.map(rowToItem), totalItems: Number(meta[0]?.total ?? 0) };
     },
 
-    async getEntry(sessionId, seq): Promise<SessionEntry | undefined> {
+    async getItem(sessionId, seq): Promise<Item | undefined> {
       const rows = await q(
         `SELECT ${ITEM_FIELDS} FROM ${ITEM_FROM} WHERE i.tenant_id = ${TENANT} AND i.session_id = $1 AND i.seq = $2`,
         [sessionId, seq],
       );
-      return rows[0] ? rowToEntry(rows[0]) : undefined;
+      return rows[0] ? rowToItem(rows[0]) : undefined;
     },
 
-    async recordLlmRequest(sessionId, rec: NewLlmRequest, signal?: AbortSignal): Promise<LlmRequestRecord> {
+    async recordLlmRequest(sessionId, rec: NewLlmRequest): Promise<LlmRequestRecord> {
       const envelope = promptEnvelopeBody(rec.promptEnvelope);
       if (envelope) {
         await q(
@@ -1473,7 +783,6 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
            ON CONFLICT (hash) DO UPDATE SET created_at = EXCLUDED.created_at
             WHERE llm_prompt_envelopes.created_at < EXCLUDED.created_at - ${ENVELOPE_TOUCH_MS}`,
           [envelope.hash, envelope.body, now()],
-          { signal },
         );
       }
       const full: LlmRequestRecord = {
@@ -1487,16 +796,11 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         promptHash: envelope?.hash ?? null,
         ...(rec.promptEnvelope !== undefined ? { promptEnvelope: rec.promptEnvelope } : {}),
         truncated: rec.truncated ?? false,
-        ttftMs: rec.ttftMs ?? null,
-        durationMs: rec.durationMs ?? null,
-        stepGapMs: rec.stepGapMs ?? null,
-        toolWallMs: rec.toolWallMs ?? null,
-        gapPhases: rec.gapPhases ?? null,
         usage: rec.usage ?? null,
         transport: rec.transport ?? null,
       };
       await q(
-        "INSERT INTO session_llm_requests(id, session_id, turn_seq, step, model, scope_label, prompt_hash, truncated, created_at, ttft_ms, duration_ms, step_gap_ms, tool_wall_json, usage_json, transport_json, gap_phases_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+        "INSERT INTO session_llm_requests(id, session_id, turn_seq, step, model, scope_label, prompt_hash, truncated, created_at, usage_json, transport_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         [
           full.id,
           full.sessionId,
@@ -1507,22 +811,16 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
           full.promptHash,
           full.truncated,
           full.createdAt,
-          full.ttftMs,
-          full.durationMs,
-          full.stepGapMs,
-          full.toolWallMs ? JSON.stringify(full.toolWallMs) : null,
           full.usage ? JSON.stringify(full.usage) : null,
           full.transport ? JSON.stringify(full.transport) : null,
-          full.gapPhases ? JSON.stringify(full.gapPhases) : null,
         ],
-        { signal },
       );
       return full;
     },
 
     async listLlmRequests(sessionId, opts): Promise<LlmRequestRecord[]> {
       const cols = opts?.omitRequest
-        ? "r.id, r.session_id, r.turn_seq, r.step, r.model, r.scope_label, r.created_at, r.truncated, r.prompt_hash, r.ttft_ms, r.duration_ms, r.step_gap_ms, r.tool_wall_json, r.usage_json, r.transport_json, r.gap_phases_json"
+        ? "r.id, r.session_id, r.turn_seq, r.step, r.model, r.scope_label, r.created_at, r.truncated, r.prompt_hash, r.usage_json, r.transport_json"
         : "r.*, e.body AS prompt_body";
       const from = opts?.omitRequest
         ? "session_llm_requests r"
@@ -1545,43 +843,6 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         args,
       );
       return rows.map(rowToLlmRequest);
-    },
-
-    async listScreenSamples(limit): Promise<ScreenSample[]> {
-      const wanted = Math.max(0, Math.trunc(limit));
-      const pageSize = Math.max(wanted, 100);
-      const samples: ScreenSample[] = [];
-      let beforeAt: number | null = null;
-      let beforeId: string | null = null;
-      while (samples.length < wanted) {
-        const rows = await q(
-          `SELECT r.id, r.session_id, r.scope_label, r.created_at, r.model, e.body AS prompt_body
-             FROM session_llm_requests r JOIN llm_prompt_envelopes e ON e.hash = r.prompt_hash
-            WHERE r.step = $1
-              AND ($3::bigint IS NULL OR (r.created_at, r.id) < ($3::bigint, $4::text))
-            ORDER BY r.created_at DESC, r.id DESC
-            LIMIT $2`,
-          [SECURITY_SCREEN_STEP, pageSize, beforeAt, beforeId],
-        );
-        for (const r of rows) {
-          const payload = screenPayloadFromEnvelope(JSON.parse(r.prompt_body as string));
-          if (!payload) continue;
-          samples.push({
-            id: r.id as string,
-            sessionId: r.session_id as string,
-            scopeLabel: r.scope_label as ScopeId,
-            createdAt: Number(r.created_at),
-            model: r.model as string,
-            payload,
-          });
-          if (samples.length === wanted) return samples;
-        }
-        if (rows.length < pageSize) break;
-        const last = rows.at(-1)!;
-        beforeAt = Number(last.created_at);
-        beforeId = last.id as string;
-      }
-      return samples;
     },
 
     async purgeLlmCaptures(cutoff, opts) {
@@ -1642,7 +903,6 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       await withPgTransaction(await pool(), async (client) => {
         await lockSession(client, sessionId);
         await client.query("DELETE FROM session_llm_requests WHERE session_id = $1", [sessionId]);
-        await client.query("DELETE FROM session_leases WHERE session_id = $1", [sessionId]);
         await client.query("DELETE FROM participants WHERE session_id = $1", [sessionId]);
         await client.query("DELETE FROM session_pins WHERE session_id = $1", [sessionId]);
         await client.query("DELETE FROM sessions WHERE id = $1", [sessionId]);
@@ -1655,13 +915,11 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         const gone = await client.query(
           `DELETE FROM sessions
             WHERE id = $1
-              AND NOT EXISTS (SELECT 1 FROM items WHERE tenant_id = ${TENANT} AND session_id = $1)
-              AND NOT EXISTS (SELECT 1 FROM session_leases WHERE session_id = $1 AND expires_at > $2)`,
-          [sessionId, now()],
+              AND NOT EXISTS (SELECT 1 FROM items WHERE tenant_id = ${TENANT} AND session_id = $1)`,
+          [sessionId],
         );
         if (gone.rowCount === 0) return false;
         await client.query("DELETE FROM session_llm_requests WHERE session_id = $1", [sessionId]);
-        await client.query("DELETE FROM session_leases WHERE session_id = $1", [sessionId]);
         await client.query("DELETE FROM participants WHERE session_id = $1", [sessionId]);
         await client.query("DELETE FROM session_pins WHERE session_id = $1", [sessionId]);
         return true;
@@ -1684,6 +942,14 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return descendantsOf(rootIds);
     },
 
+    async inheritedOrigin(session): Promise<SessionOrigin> {
+      const rows = await q(
+        `WITH RECURSIVE ${ancestry("s.id = $1")} SELECT origin FROM ancestry ORDER BY cardinality(path) DESC LIMIT 1`,
+        [session.id],
+      );
+      return (rows[0]?.origin as SessionOrigin | undefined) ?? "conversation";
+    },
+
     async listDescendantsForParticipant(rootId, principalId, limit): Promise<Session[]> {
       const ids = (await descendantsOf([rootId])).map((d) => d.id).slice(0, Math.max(0, Math.floor(limit)));
       if (!ids.length) return [];
@@ -1696,6 +962,21 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
 
     async getForParticipant(sessionId, principalId): Promise<Session | null> {
       return participantSession(sessionId, principalId);
+    },
+
+    async sameScopeAncestors(threadRefs) {
+      const rows = await q(
+        `WITH RECURSIVE up(leaf_scope, id, scope_id, parent_id, depth, path) AS (
+           SELECT l.scope_id, p.id, p.scope_id, p.parent_session_id, 1, ARRAY[l.id, p.id]
+             FROM sessions l JOIN sessions p ON p.id = l.parent_session_id AND p.id <> l.id WHERE l.thread_ref = ANY($1::text[])
+           UNION ALL
+           SELECT u.leaf_scope, p.id, p.scope_id, p.parent_session_id, u.depth + 1, u.path || p.id FROM up u
+             CROSS JOIN LATERAL (SELECT * FROM sessions WHERE id = u.parent_id OFFSET 0) p WHERE NOT p.id = ANY(u.path)
+         ), hits AS (SELECT id, min(depth) AS depth FROM up WHERE scope_id = leaf_scope GROUP BY id)
+         SELECT s.* FROM hits JOIN sessions s ON s.id = hits.id ORDER BY hits.depth, s.id`,
+        [[...threadRefs]],
+      );
+      return rows.map(rowToSession);
     },
 
     async updateParticipantView(sessionId, principalId, patch): Promise<void> {
@@ -1775,12 +1056,14 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       return res.length > 0;
     },
 
-    async visibleEntries(sessionId, principalId, opts?: GetEntriesOptions): Promise<SessionEntry[]> {
+    async visibleItems(sessionId, principalId, opts?: GetItemsOptions): Promise<Item[]> {
       const params: unknown[] = [sessionId, principalId, opts?.sinceSeq ?? 0];
       let sql = `SELECT ${ITEM_FIELDS} FROM ${ITEM_FROM}
            JOIN participants p ON p.session_id = i.session_id AND p.principal_id = $2
           WHERE i.tenant_id = ${TENANT} AND i.session_id = $1 AND i.seq >= $3
             AND ${withinParticipantWindow("i", "p")}`;
+      if (opts?.messagesOnly)
+        sql += " AND i.kind IN ('UserMessage', 'SteeringMessage', 'AgentMessage') AND i.variant IS NULL";
       if (opts?.transcript) sql += ` AND ${transcriptItemPredicate("i", "p")}`;
       if (opts?.beforeSeq !== undefined) {
         params.push(opts.beforeSeq);
@@ -1791,7 +1074,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         params.push(opts.limit);
         sql += ` LIMIT $${params.length}`;
       }
-      return (await q(sql, params)).map(rowToEntry).reverse();
+      return (await q(sql, params)).map(rowToItem).reverse();
     },
 
     async searchSessionTitles(principalId, query, limit = 20): Promise<Session[]> {
@@ -1799,7 +1082,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       if (needle.length < 2) return [];
       const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
       const rows = await q(
-        participantSessionsSql(" AND COALESCE(p.title, s.title) ILIKE $2") +
+        participantSessionsSql(` AND ${OWN_CHAT("s")} AND COALESCE(p.title, s.title) ILIKE $2`) +
           " ORDER BY COALESCE(s.last_activity, s.created_at) DESC, s.id LIMIT $3",
         [principalId, like, Math.max(1, Math.min(Math.floor(limit), 100))],
         { timeoutMs: SEARCH_TIMEOUT_MS },
@@ -1818,7 +1101,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
                 s.scope_id, COALESCE(p.title, s.title) AS title, s.channel_name, s.surface, p.archived
            FROM items i
            JOIN participants p ON p.session_id = i.session_id AND p.principal_id = $1
-           JOIN sessions s ON s.id = i.session_id
+           JOIN sessions s ON s.id = i.session_id AND ${OWN_CHAT("s")}
           WHERE i.tenant_id = ${TENANT} AND i.search @@ to_tsquery('simple', $2)
             AND ${SEARCHABLE_ITEM("i")}
             AND ${withinParticipantWindow("i", "p")}
@@ -2021,11 +1304,15 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
           `WITH RECURSIVE affected(id) AS (
              SELECT unnest($1::text[])
              UNION
-             SELECT s.id FROM sessions s JOIN affected a ON s.parent_session_id = a.id
+             SELECT c.id FROM affected a
+               CROSS JOIN LATERAL (SELECT id FROM sessions WHERE parent_session_id = a.id OFFSET 0) c
            )
            INSERT INTO session_spend_dirty(day)
-           SELECT DISTINCT floor(r.created_at::numeric / 86400000)::bigint
-             FROM session_llm_requests r JOIN affected a ON a.id = r.session_id WHERE r.usage_json IS NOT NULL
+           SELECT DISTINCT d.day FROM affected a
+             CROSS JOIN LATERAL (
+               SELECT floor(created_at::numeric / 86400000)::bigint AS day FROM session_llm_requests
+                WHERE session_id = a.id AND usage_json IS NOT NULL OFFSET 0
+             ) d
            ON CONFLICT DO NOTHING`,
           [changed.rows.map((r) => r.session_id)],
         );
@@ -2045,7 +1332,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
             await client.query(
               `INSERT INTO session_spend_days(day, rows, updated_at) VALUES ($1, $2, $3)
                ON CONFLICT (day) DO UPDATE SET rows = EXCLUDED.rows, updated_at = EXCLUDED.updated_at`,
-              [day, jsonbSafeStringify(rows.rows), updatedAt],
+              [day, jsonbStringify(rows.rows), updatedAt],
             );
           });
         } catch (error) {

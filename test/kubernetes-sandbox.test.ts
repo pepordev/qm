@@ -8,15 +8,14 @@ import type { V1PersistentVolumeClaim, V1Pod } from "@kubernetes/client-node";
 import { createKubernetesSandbox, type KubernetesSandboxOptions } from "../src/sandbox/kubernetes-sandbox.ts";
 import { execExitCode, type KubernetesSandboxApi } from "../src/sandbox/kubernetes-api.ts";
 import { sandboxScopeName } from "../src/sandbox/exec-sandbox-base.ts";
-import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
+import { createNoopAdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { testMap } from "./support/test-database.ts";
 import { scopeId } from "../src/types.ts";
 import { orgId } from "../src/config.ts";
 import { hashId } from "../src/util/crypto.ts";
 
 const NS = "qm-sandboxes";
 const scope = scopeId("personal", "tester");
-const layers = [{ scopeId: scope, mountPath: "/", mode: "rw" as const }];
 const name = sandboxScopeName("qm", scope);
 
 interface FakeOptions {
@@ -148,14 +147,16 @@ let home = "";
 
 function makeSandbox(fake: ReturnType<typeof fakeApi>, extra: Partial<KubernetesSandboxOptions> = {}) {
   home = extra.homeDir ?? mkdtempSync(join(tmpdir(), "kube-home-"));
-  return createKubernetesSandbox(createLocalWorkspaceStore(mkdtempSync(join(tmpdir(), "kube-ws-"))), {
+  return createKubernetesSandbox({
     namespace: NS,
     image: "registry.example/qm-sandbox@sha256:abc",
     storageClassName: "az-disk-retain",
     storageSize: "25Gi",
     homeDir: home,
     readyTimeoutSec: 5,
-    store: createMemoryMap(),
+    store: testMap(),
+    epochStore: testMap(),
+    advisoryLock: createNoopAdvisoryLock(),
     api: fake.api,
     ...extra,
   });
@@ -164,7 +165,7 @@ function makeSandbox(fake: ReturnType<typeof fakeApi>, extra: Partial<Kubernetes
 test("provision creates the home claim with the configured storage class and size", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   assert.equal(h.coldStart, true);
   const pvc = fake.pvcs.get(name)!;
   assert.equal(pvc.spec?.storageClassName, "az-disk-retain");
@@ -177,7 +178,7 @@ test("provision creates the home claim with the configured storage class and siz
 test("omitting the storage class leaves the cluster default", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake, { storageClassName: undefined, storageSize: undefined });
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   const pvc = fake.pvcs.get(name)!;
   assert.equal("storageClassName" in (pvc.spec ?? {}), false);
   assert.equal(pvc.spec?.resources?.requests?.storage, "10Gi");
@@ -191,7 +192,7 @@ test("sandbox pods are unprivileged and mount the claim as home", async () => {
     tolerations: [{ key: "sandbox", operator: "Exists", effect: "NoSchedule" }],
     imagePullSecrets: ["regcred"],
   });
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   const spec = fake.pods.get(name)!.spec!;
   const c = spec.containers[0]!;
   assert.equal(spec.automountServiceAccountToken, false);
@@ -217,18 +218,18 @@ test("sandbox pods are unprivileged and mount the claim as home", async () => {
 
 test("a running pod is reused; a pod from an older image is replaced while the claim is kept", async () => {
   const fake = fakeApi();
-  await makeSandbox(fake).provision(layers);
+  await makeSandbox(fake).provision(scope);
   const claimUid = fake.pvcs.get(name)!.metadata!.uid;
   fake.calls.length = 0;
 
-  const again = await makeSandbox(fake, { homeDir: home }).provision(layers);
+  const again = await makeSandbox(fake, { homeDir: home }).provision(scope);
   assert.equal(again.coldStart, false);
   assert.ok(!fake.calls.some((c) => c.startsWith("createPod")), "same config: no new pod");
 
   const upgraded = await makeSandbox(fake, {
     image: "registry.example/qm-sandbox@sha256:def",
     homeDir: home,
-  }).provision(layers);
+  }).provision(scope);
   assert.equal(upgraded.coldStart, true);
   assert.ok(fake.calls.includes(`deletePod ${name}`));
   assert.equal(fake.pods.get(name)!.spec!.containers[0]!.image, "registry.example/qm-sandbox@sha256:def");
@@ -238,19 +239,19 @@ test("a running pod is reused; a pod from an older image is replaced while the c
 test("resources owned by another organization are refused", async () => {
   const fake = fakeApi();
   fake.pvcs.set(name, { metadata: { name, uid: "x", labels: { "qm.dev/sandbox": "true", "qm.dev/org": "other" } } });
-  await assert.rejects(makeSandbox(fake).provision(layers), /not owned by this organization/);
+  await assert.rejects(makeSandbox(fake).provision(scope), /not owned by this organization/);
   assert.ok(!fake.calls.some((c) => c.startsWith("createPod")));
 });
 
 test("image pull failures surface without waiting for the timeout", async () => {
   const fake = fakeApi({ startDelayReads: 100, waitingReason: "ImagePullBackOff" });
-  await assert.rejects(makeSandbox(fake).provision(layers), /ImagePullBackOff/);
+  await assert.rejects(makeSandbox(fake).provision(scope), /ImagePullBackOff/);
 });
 
 test("commands run through exec with exit codes and timeouts", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers, { env: { GREETING: "hola" } });
+  const h = await sandbox.provision(scope, { env: { GREETING: "hola" } });
   const ok = await sandbox.run(h, 'echo "$GREETING from $(pwd)"');
   assert.equal(ok.code, 0);
   assert.equal(ok.stdout.trim(), `hola from ${home}/workspace`);
@@ -264,7 +265,7 @@ test("commands run through exec with exit codes and timeouts", async () => {
 test("scripts too long for one argument still run", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   const long = `x=${"a".repeat(200 * 1024)}; printf %s "\${#x}"`;
   const r = await sandbox.run(h, long);
   assert.equal(r.code, 0);
@@ -274,7 +275,7 @@ test("scripts too long for one argument still run", async () => {
 test("files round-trip through exec, including multi-chunk binaries", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   const big = Buffer.alloc(700 * 1024);
   for (let i = 0; i < big.length; i++) big[i] = (i * 31) % 256;
   await sandbox.writeFileBytes(h, "data/blob.bin", big);
@@ -288,7 +289,7 @@ test("files round-trip through exec, including multi-chunk binaries", async () =
 test("scratch sandboxes use a size-limited emptyDir and are deleted at teardown", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake, { ephemeralStorage: "3Gi" });
-  const h = await sandbox.provision(layers, { scratch: { key: "job-1" } });
+  const h = await sandbox.provision(scope, { scratch: { key: "job-1" } });
   const pod = fake.pods.get(h.id)!;
   assert.equal(pod.metadata?.labels?.["qm.dev/kind"], "scratch");
   assert.equal(pod.spec?.restartPolicy, "Never");
@@ -301,7 +302,7 @@ test("scratch sandboxes use a size-limited emptyDir and are deleted at teardown"
 test("destroyScope deletes the pod and the home claim", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   await sandbox.destroyScope!(scope);
   assert.equal(fake.pods.has(name), false);
   assert.equal(fake.pvcs.has(name), false);
@@ -309,9 +310,9 @@ test("destroyScope deletes the pod and the home claim", async () => {
 
 test("idle scopes are parked: pod deleted, claim kept, running jobs protected", async () => {
   const fake = fakeApi();
-  const store = createMemoryMap<{ lastActivityMs?: number }>();
+  const store = testMap<{ lastActivityMs?: number }>();
   const sandbox = makeSandbox(fake, { store });
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
 
   await store.put(scope, { lastActivityMs: Date.now() - 60_000 });
   const { processId } = await sandbox.startProcess!(h, "sleep 30");
@@ -328,7 +329,7 @@ test("idle scopes are parked: pod deleted, claim kept, running jobs protected", 
   const status = await sandbox.computerStatus!(scope);
   assert.equal(status.lifecycleState, "paused");
 
-  const back = await sandbox.provision(layers);
+  const back = await sandbox.provision(scope);
   assert.equal(back.coldStart, true);
   assert.equal(fake.pods.has(name), true);
 });
@@ -356,7 +357,7 @@ test("exec status codes map to exit codes", () => {
 test("the longest allowed prefix still yields valid scratch pod names", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake, { namePrefix: "abcdefg" });
-  const h = await sandbox.provision(layers, { scratch: { key: "k".repeat(200) } });
+  const h = await sandbox.provision(scope, { scratch: { key: "k".repeat(200) } });
   assert.ok(h.id.length <= 63, `${h.id} is ${h.id.length} characters`);
   assert.match(h.id, /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
   assert.throws(() => makeSandbox(fakeApi(), { namePrefix: "abcdefgh" }), /at most 7 characters/);
@@ -365,7 +366,7 @@ test("the longest allowed prefix still yields valid scratch pod names", async ()
 test("command text, env values, and file bytes never appear in the exec argv", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers, { env: { API_TOKEN: "tok-sensitive-123" } });
+  const h = await sandbox.provision(scope, { env: { API_TOKEN: "tok-sensitive-123" } });
   await sandbox.run(h, "echo argv-check-marker");
   await sandbox.writeFile(h, "secret.txt", "file-sensitive-456");
   assert.equal(await sandbox.readFile(h, "secret.txt"), "file-sensitive-456");
@@ -378,7 +379,7 @@ test("command text, env values, and file bytes never appear in the exec argv", a
 test("commands that read stdin see EOF instead of hanging", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   const r = await sandbox.run(h, "cat; echo done", { timeoutMs: 5000 });
   assert.equal(r.timedOut, false);
   assert.equal(r.stdout.trim(), "done");
@@ -387,7 +388,7 @@ test("commands that read stdin see EOF instead of hanging", async () => {
 test("timeouts kill background children of the command", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   const started = Date.now();
   const r = await sandbox.run(h, "sleep 30 & sleep 30", { timeoutMs: 1000 });
   assert.equal(r.timedOut, true);
@@ -397,15 +398,15 @@ test("timeouts kill background children of the command", async () => {
 
 test("a newer config epoch replaces older pods, and older replicas never downgrade them", async () => {
   const fake = fakeApi();
-  const epochStore = createMemoryMap<{ generation: number }>();
+  const epochStore = testMap<{ generation: number }>();
   const oldImage = "registry.example/qm-sandbox@sha256:abc";
   const newImage = "registry.example/qm-sandbox@sha256:def";
-  await makeSandbox(fake, { image: oldImage, epochStore }).provision(layers);
-  await makeSandbox(fake, { image: newImage, epochStore, homeDir: home }).provision(layers);
+  await makeSandbox(fake, { image: oldImage, epochStore }).provision(scope);
+  await makeSandbox(fake, { image: newImage, epochStore, homeDir: home }).provision(scope);
   assert.equal(fake.pods.get(name)!.spec!.containers[0]!.image, newImage);
   assert.equal(fake.pods.get(name)!.metadata!.annotations!["qm.dev/config-epoch"], "2");
   fake.calls.length = 0;
-  const old = await makeSandbox(fake, { image: oldImage, epochStore, homeDir: home }).provision(layers);
+  const old = await makeSandbox(fake, { image: oldImage, epochStore, homeDir: home }).provision(scope);
   assert.equal(old.coldStart, false);
   assert.ok(!fake.calls.some((c) => c.startsWith("deletePod")), "older replica keeps the newer pod");
   assert.equal(fake.pods.get(name)!.spec!.containers[0]!.image, newImage);
@@ -414,18 +415,21 @@ test("a newer config epoch replaces older pods, and older replicas never downgra
 test("a stale pod with a running job is kept until the job ends", async () => {
   const fake = fakeApi();
   const first = makeSandbox(fake);
-  const h = await first.provision(layers);
+  const h = await first.provision(scope);
   await first.startProcess!(h, "sleep 30");
   const homeDir = home;
-  const upgraded = createKubernetesSandbox(createLocalWorkspaceStore(mkdtempSync(join(tmpdir(), "kube-ws-"))), {
+  const upgraded = createKubernetesSandbox({
     namespace: NS,
     image: "registry.example/qm-sandbox@sha256:def",
     homeDir,
     readyTimeoutSec: 5,
+    store: testMap(),
+    epochStore: testMap(),
+    advisoryLock: createNoopAdvisoryLock(),
     api: fake.api,
   });
   fake.calls.length = 0;
-  const again = await upgraded.provision(layers);
+  const again = await upgraded.provision(scope);
   assert.equal(again.coldStart, false);
   assert.ok(!fake.calls.some((c) => c.startsWith("deletePod")));
   for (const p of await first.listProcesses!(h)) await first.signalProcess!(h, p.processId, "KILL");
@@ -434,7 +438,7 @@ test("a stale pod with a running job is kept until the job ends", async () => {
 test("a running pod is only used once its Ready condition is true", async () => {
   const fake = fakeApi({ runningNotReady: 2 });
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   assert.equal(h.coldStart, true);
   assert.equal((await sandbox.run(h, "echo ok")).stdout.trim(), "ok");
 });
@@ -442,7 +446,7 @@ test("a running pod is only used once its Ready condition is true", async () => 
 test("scratch pods carry a deadline and finished ones are reaped", async () => {
   const fake = fakeApi();
   const sandbox = makeSandbox(fake);
-  const h = await sandbox.provision(layers, { scratch: { key: "job-2" } });
+  const h = await sandbox.provision(scope, { scratch: { key: "job-2" } });
   assert.ok((fake.pods.get(h.id)!.spec!.activeDeadlineSeconds ?? 0) > 0);
   fake.phases.set(h.id, "Failed");
   const { reaped } = await sandbox.reapDeepIdle!(60_000);
@@ -452,9 +456,9 @@ test("scratch pods carry a deadline and finished ones are reaped", async () => {
 
 test("recently active scopes are not reaped", async () => {
   const fake = fakeApi();
-  const store = createMemoryMap<{ lastActivityMs?: number }>();
+  const store = testMap<{ lastActivityMs?: number }>();
   const sandbox = makeSandbox(fake, { store });
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   assert.deepEqual(await sandbox.reapDeepIdle!(60_000), { reaped: 0 });
   assert.equal(fake.pods.has(name), true);
 });
@@ -469,7 +473,7 @@ test("a claim annotated for another scope is refused", async () => {
       annotations: { "qm.dev/scope": "other-scope" },
     },
   });
-  await assert.rejects(makeSandbox(fake).provision(layers), /different scope/);
+  await assert.rejects(makeSandbox(fake).provision(scope), /different scope/);
 });
 
 test("the sandbox API URL replaces the public URL only for this backend's env", async () => {
@@ -478,7 +482,7 @@ test("the sandbox API URL replaces the public URL only for this backend's env", 
     publicApiUrl: "https://qm.example.com",
     sandboxApiUrl: "http://qm-core.qm.svc:8080",
   });
-  const h = await sandbox.provision(layers, {
+  const h = await sandbox.provision(scope, {
     env: {
       AGENT_API_URL: "https://qm.example.com",
       BROWSE_LAB_BASE_URL: "https://qm.example.com/v1/browser-model",
@@ -492,9 +496,9 @@ test("the sandbox API URL replaces the public URL only for this backend's env", 
 
 test("idle pods stop after the idle-stop window, sooner than deep idle", async () => {
   const fake = fakeApi();
-  const store = createMemoryMap<{ lastActivityMs?: number }>();
+  const store = testMap<{ lastActivityMs?: number }>();
   const sandbox = makeSandbox(fake, { store, idleStopSec: 60 });
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   await store.put(scope, { lastActivityMs: Date.now() - 30_000 });
   assert.deepEqual(await sandbox.reapDeepIdle!(3 * 24 * 3600_000), { reaped: 0 }, "still inside the window");
   await store.put(scope, { lastActivityMs: Date.now() - 120_000 });
@@ -505,9 +509,9 @@ test("idle pods stop after the idle-stop window, sooner than deep idle", async (
 
 test("idle stop can be disabled, leaving only deep idle", async () => {
   const fake = fakeApi();
-  const store = createMemoryMap<{ lastActivityMs?: number }>();
+  const store = testMap<{ lastActivityMs?: number }>();
   const sandbox = makeSandbox(fake, { store, idleStopSec: 0 });
-  await sandbox.provision(layers);
+  await sandbox.provision(scope);
   await store.put(scope, { lastActivityMs: Date.now() - 3600_000 });
   assert.deepEqual(await sandbox.reapDeepIdle!(3 * 24 * 3600_000), { reaped: 0 });
   assert.deepEqual(await sandbox.reapDeepIdle!(0), { reaped: 0 });
@@ -517,9 +521,9 @@ test("idle stop can be disabled, leaving only deep idle", async () => {
 test("a long-running command keeps its sandbox marked active", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"] });
   const fake = fakeApi();
-  const store = createMemoryMap<{ lastActivityMs?: number }>();
+  const store = testMap<{ lastActivityMs?: number }>();
   const sandbox = makeSandbox(fake, { store, idleStopSec: 60 });
-  const h = await sandbox.provision(layers);
+  const h = await sandbox.provision(scope);
   await store.put(scope, { lastActivityMs: 1 });
   const running = sandbox.run(h, "sleep 1");
   await new Promise((resolve) => setImmediate(resolve));

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { setupOAuthUserServer } from "../src/mcp/mcp-oauth-setup.ts";
 import { parseMcpDefaultServers, seedMcpDefaultServers, type SeededMcpDefault } from "../src/mcp/mcp-defaults.ts";
 import { createMcpServerStore, type McpServer } from "../src/mcp/mcp-server-store.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
+import { testMap } from "./support/test-database.ts";
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
@@ -149,8 +149,8 @@ test("default MCP servers are validated and never carry secrets", () => {
 });
 
 test("seeding registers missing defaults once and never overwrites an admin's server", async () => {
-  const store = createMcpServerStore(createMemoryMap<McpServer>());
-  const seededIds = createMemoryMap<SeededMcpDefault>();
+  const store = createMcpServerStore(testMap<McpServer>());
+  const seededIds = testMap<SeededMcpDefault>();
   let registrations = 0;
   const { fetchImpl } = fakeFetch({
     ...gitlabLike,

@@ -7,13 +7,15 @@ import { shownFacts } from "../memory/recall-delta.ts";
 import { RECALL_MAX_CHARS } from "../memory/notebook.ts";
 import type { AclStore } from "../acl/acl-store.ts";
 import { parseRef } from "../acl/resource-ref.ts";
-import { principalEntitledToScope } from "./context-filter.ts";
+import { entitledScopes } from "./context-filter.ts";
 import { swallowAs } from "../util/errors.ts";
+import { tracePhase } from "../../plugins/chassis/src/error-reporting.ts";
 import { readContextFile } from "./context-files.ts";
 import type { FileArtifactStore } from "../files/file-artifact-store.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
-import type { MemoryService } from "../memory/memory-service.ts";
-import { recallMemoryScopes, writableMemoryScope, type MemoryPolicy } from "../memory/policy.ts";
+import type { MemoryRecallContext, MemoryService } from "../memory/memory-service.ts";
+import type { MemoryFact } from "../memory/facts.ts";
+import { recallMemoryScopes, type MemoryPolicy } from "../memory/policy.ts";
 import type { SkillStore, GrantedSkillRef } from "../skills/skill-store.ts";
 import { type Resolution, type ScopeId, type Principal } from "../types.ts";
 import { carriedFileHandles, sharingSourcesForTurn } from "./sharing-access.ts";
@@ -36,14 +38,15 @@ type ContextInput = Omit<Parameters<typeof sharingSourcesForTurn>[0], "posture">
   projects?: Pick<ProjectStore, "recognizes" | "name">;
 };
 
-// A turn-local view, never a reusable capability or a cross-turn cache.
 export async function resolveTurnContext(input: ContextInput) {
   const { resolution, memoryPolicy, useMemory } = input;
   const sharingSources = input.external
     ? []
     : await sharingSourcesForTurn({ ...input, posture: resolution.sharingPosture });
-  const memoryScopeId = writableMemoryScope(resolution.layers, input.targetScope);
-  const baseRecallScopes = useMemory ? recallMemoryScopes(memoryPolicy, resolution.layers, memoryScopeId) : [];
+  const memoryScopeId = resolution.writableScopeId;
+  const baseRecallScopes = useMemory
+    ? recallMemoryScopes(memoryPolicy, memoryScopeId, resolution.readOnlyScopeIds)
+    : [];
   const read = [
     ...new Set([...baseRecallScopes, ...(useMemory && memoryPolicy.recall === "visible" ? sharingSources : [])]),
   ];
@@ -82,19 +85,49 @@ export async function resolveTurnContext(input: ContextInput) {
     memoryAccess,
     memory,
     memoryLabels,
-    memorySnapshot: async (auditReads = true) => {
-      const notebooks = await Promise.all(read.map(async (scope) => ({ scope, facts: await memory.facts?.(scope) })));
-      if (auditReads) for (const { scope } of notebooks) recordRead(scope, "memory");
+    memorySnapshot: async () => {
+      const notebooks = await tracePhase(
+        "turn.memory_snapshot",
+        () => Promise.all(read.map(async (scope) => ({ scope, facts: await memory.facts?.(scope) }))),
+        { counts: (loaded) => ({ "qm.facts": loaded.reduce((sum, { facts }) => sum + (facts?.length ?? 0), 0) }) },
+      );
+      for (const { scope } of notebooks) recordRead(scope, "memory");
       return {
         held: new Map(notebooks.map(({ scope, facts }) => [scope, shownFacts(facts ?? [])])),
+        loaded: new Map(notebooks.flatMap(({ scope, facts }) => (facts?.length ? [[scope, facts] as const] : []))),
         facts: notebooks.flatMap(({ facts }) => facts ?? []),
         complete: notebooks.every(({ facts }) => !!facts),
       };
     },
-    recallMemory: (query: string) =>
-      recallAcrossScopes(memory, read, { query, actorId: input.actor.id, maxChars: RECALL_MAX_CHARS }, memoryLabels),
-    searchMemory: async (query: string, limit = 20, scope?: ScopeId): Promise<string[] | null> => {
-      const hits = await searchNotebooks(memory, read, query, limit, scope, input.actor.id);
+    recallMemory: (
+      query: string,
+      disclosedFacts?: ReadonlyMap<ScopeId, readonly MemoryFact[]>,
+      report?: MemoryRecallContext["report"],
+    ) =>
+      tracePhase(
+        "turn.memory_recall",
+        () =>
+          recallAcrossScopes(
+            memory,
+            read,
+            {
+              query,
+              actorId: input.actor.id,
+              maxChars: RECALL_MAX_CHARS,
+              ...(disclosedFacts ? { disclosedFacts } : {}),
+              ...(report ? { report } : {}),
+            },
+            memoryLabels,
+          ),
+        { counts: (recalled) => ({ "qm.recalled": recalled.length }) },
+      ),
+    searchMemory: async (
+      query: string,
+      limit = 20,
+      scope?: ScopeId,
+      report?: MemoryRecallContext["report"],
+    ): Promise<string[] | null> => {
+      const hits = await searchNotebooks(memory, read, query, limit, scope, input.actor.id, report);
       if (hits) for (const source of scope === undefined ? read : [scope]) recordRead(source, "memory");
       return hits;
     },
@@ -112,9 +145,7 @@ export async function resolveTurnContext(input: ContextInput) {
       const skillScopes = [
         ...new Set([
           memoryScopeId,
-          ...resolution.layers
-            .filter((layer) => layer.mode === "ro" && layer.scopeId !== resolution.orgScopeId)
-            .map((layer) => layer.scopeId),
+          ...resolution.readOnlyScopeIds.filter((scope) => scope !== resolution.orgScopeId),
           ...sharingSources,
           ...(!input.external ? [resolution.orgScopeId] : []),
         ]),
@@ -128,7 +159,7 @@ export async function resolveTurnContext(input: ContextInput) {
                 input.audience,
                 input.targetScope,
                 resolution.orgScopeId,
-                principalEntitledToScope,
+                entitledScopes,
               )
               .catch(swallowAs("context: skill grants for audience", []))
           ).map((grant) => ({ id: parseRef(grant.ref).id, ownerScopeId: grant.ownerScopeId }));

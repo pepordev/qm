@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { V1PersistentVolumeClaim, V1Pod, V1Toleration } from "@kubernetes/client-node";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
-import { createMemoryAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
 import { orgId as configOrgId } from "../config.ts";
 import { sleep } from "../util/async.ts";
 import { errMessage, swallowAs } from "../util/errors.ts";
@@ -31,7 +30,7 @@ import type {
   SandboxHandle,
   TeardownOptions,
 } from "./sandbox.ts";
-import type { WorkspaceLayer } from "../types.ts";
+import type { ScopeId } from "../types.ts";
 
 const HOME_DIR = "/root";
 const CONTAINER = "sandbox";
@@ -109,9 +108,9 @@ export interface KubernetesSandboxOptions extends BlobStagingOptions {
   idleStopSec?: number;
   sandboxApiUrl?: string;
   publicApiUrl?: string;
-  store?: DurableMap<StoredKubernetesSandbox>;
-  epochStore?: DurableMap<StoredConfigEpoch>;
-  advisoryLock?: AdvisoryLock;
+  store: DurableMap<StoredKubernetesSandbox>;
+  epochStore: DurableMap<StoredConfigEpoch>;
+  advisoryLock: AdvisoryLock;
   inCluster?: boolean;
   extraTools?: string[];
   credentialPaths?: CredentialPathSpec[];
@@ -197,7 +196,7 @@ function rewriteApiUrl(env: Record<string, string>, from: string, to: string): R
   return out;
 }
 
-export function createKubernetesSandbox(workspace: WorkspaceStore, opts: KubernetesSandboxOptions): Sandbox {
+export function createKubernetesSandbox(opts: KubernetesSandboxOptions): Sandbox {
   const prefix = opts.namePrefix ?? DEFAULT_PREFIX;
   const homeDir = opts.homeDir ?? HOME_DIR;
   const procDir = `${homeDir}/.agent-proc`;
@@ -213,8 +212,8 @@ export function createKubernetesSandbox(workspace: WorkspaceStore, opts: Kuberne
   const userNamespace = opts.userNamespace ?? true;
   const idleStopMs = (opts.idleStopSec ?? DEFAULT_IDLE_STOP_SEC) * 1000;
   const scratchDeadlineSec = Math.max(SCRATCH_MIN_DEADLINE_SEC, defaultTimeoutSec * 4);
-  const store = opts.store ?? createMemoryMap<StoredKubernetesSandbox>();
-  const advisoryLock = opts.advisoryLock ?? createMemoryAdvisoryLock();
+  const store = opts.store;
+  const advisoryLock = opts.advisoryLock;
   const orgLabel = hashId([configOrgId()], 16);
   const ownerSelector = `${LABEL_SANDBOX}=true,${LABEL_ORG}=${orgLabel}`;
   const generationKey = createHash("sha256")
@@ -236,7 +235,7 @@ export function createKubernetesSandbox(workspace: WorkspaceStore, opts: Kuberne
     .slice(0, 32);
   const fingerprint = generationKey.slice(0, 16);
   const configEpoch = createConfigEpochResolver(
-    opts.epochStore ?? createMemoryMap<StoredConfigEpoch>(),
+    opts.epochStore,
     generationKey,
     advisoryLock,
     `kubernetes-config-epoch:${configOrgId()}`,
@@ -579,7 +578,6 @@ export function createKubernetesSandbox(workspace: WorkspaceStore, opts: Kuberne
   }
 
   const base = createExecSandboxBase({
-    workspace,
     label: "kubernetes",
     prefix,
     homeDir,
@@ -608,9 +606,9 @@ export function createKubernetesSandbox(workspace: WorkspaceStore, opts: Kuberne
     forgetInstance: (name) => running.delete(name),
   });
 
-  const provision = (layers: WorkspaceLayer[], provOpts?: ProvisionOptions): Promise<SandboxHandle> => {
-    if (!opts.sandboxApiUrl || !opts.publicApiUrl || !provOpts?.env) return base.provision(layers, provOpts);
-    return base.provision(layers, {
+  const provision = (ownerScopeId: ScopeId, provOpts?: ProvisionOptions): Promise<SandboxHandle> => {
+    if (!opts.sandboxApiUrl || !opts.publicApiUrl || !provOpts?.env) return base.provision(ownerScopeId, provOpts);
+    return base.provision(ownerScopeId, {
       ...provOpts,
       env: rewriteApiUrl(provOpts.env, opts.publicApiUrl, opts.sandboxApiUrl),
     });

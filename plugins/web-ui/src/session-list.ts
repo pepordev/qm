@@ -44,7 +44,10 @@ export function automationRunLabel(s: Pick<CoreSession, "surface">): string | nu
 }
 
 export function sidebarSessions(sessions: readonly CoreSession[]): CoreSession[] {
-  return sessions.filter((session) => !session.parentSessionId && !automationRunLabel(session));
+  return sessions.filter(
+    (session) =>
+      !session.parentSessionId && (!session.sideChat || session.sideChat.expanded) && !automationRunLabel(session),
+  );
 }
 
 export function splitPinned<T extends Pick<CoreSession, "pinned">>(sessions: readonly T[]): { pinned: T[]; rest: T[] } {
@@ -330,6 +333,6 @@ function nextFireIn(at: number): string {
   const mins = Math.round((at - Date.now()) / 60_000);
   if (mins <= 0) return "due now";
   if (mins < 60) return `in ${mins}m`;
-  if (mins < 1440) return `in ${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
+  if (mins < 1440) return `in ${Math.floor(mins / 60)}h ${mins % 60}m`;
   return `in ${Math.floor(mins / 1440)}d`;
 }

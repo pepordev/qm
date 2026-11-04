@@ -13,6 +13,7 @@ import {
 import { isAccountType, PROVIDERS } from "../../../connectors/oauth.ts";
 import { discoverOAuth, httpsUrl, parseScopes, type DiscoveredOAuth } from "../../../mcp/oauth-discovery.ts";
 import { mcpOAuthRedirectUri, setupOAuthUserServer, type OAuthUserSetup } from "../../../mcp/mcp-oauth-setup.ts";
+import { errMessage } from "../../../util/errors.ts";
 import { sendJson } from "../../http.ts";
 import type { ApiCtx } from "../route.ts";
 import { audit, authorizeAdmin, orgScope } from "../shared.ts";
@@ -158,15 +159,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   ) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "per-user credentials require a credentialHost" });
   }
-  if (
-    credentialScope === "per-user" &&
-    parsed.protocol !== "https:" &&
-    !["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)
-  ) {
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message: "per-user credentials require HTTPS (except loopback)",
-    });
+  if (credentialScope === "per-user" && parsed.protocol !== "https:") {
+    return sendJson(ctx.res, 400, { error: "bad_request", message: "per-user credentials require HTTPS" });
   }
   let oauth: OAuthUserSetup | undefined;
   if (oauthUser) {
@@ -269,11 +263,13 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   let toolNames: string[] | undefined;
   if (b.validate !== false && !oauthUser && ctx.deps.mcpToolService) {
     try {
-      toolNames = await ctx.deps.mcpToolService.probe(server, authorized.id);
+      const listing = await ctx.deps.mcpToolService.probe(server, authorized.id);
+      toolNames = listing.tools.map((t) => t.name);
+      if (listing.about) server.about = listing.about;
     } catch (e) {
       return sendJson(ctx.res, 400, {
         error: "unreachable",
-        message: `tools/list against ${parsed.host} failed: ${e instanceof Error ? e.message : String(e)}`,
+        message: `tools/list against ${parsed.host} failed: ${errMessage(e)}`,
       });
     }
   }

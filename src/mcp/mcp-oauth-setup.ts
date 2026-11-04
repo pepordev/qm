@@ -1,6 +1,7 @@
 import { buildDiscoveryUrls } from "@modelcontextprotocol/sdk/client/auth.js";
 import { errMessage } from "../util/errors.ts";
 import { httpsUrl, parseScopes } from "./oauth-discovery.ts";
+import { publicFetch } from "../util/network.ts";
 
 const DISCOVERY_TIMEOUT_MS = 10_000;
 
@@ -121,7 +122,8 @@ export async function setupOAuthUserServer(
   input: OAuthUserSetupInput,
   opts: { redirectUri?: string; clientName: string; fetchImpl?: Fetch },
 ): Promise<OAuthUserSetup> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  // Admin-supplied URLs: refuse private and loopback addresses, as core does for every MCP/OAuth endpoint.
+  const fetchImpl = opts.fetchImpl ?? publicFetch;
   const resource = new URL(input.url);
   let authorize = httpsUrl(input.oauthAuthorizeUrl);
   let token = httpsUrl(input.oauthTokenUrl);

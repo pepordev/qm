@@ -1,3 +1,4 @@
+import { item } from "./item-fixture.ts";
 import { browserEnv } from "./browser-env.ts";
 import type { Conversation } from "../src/conv-types.ts";
 import type { CoreContext, CoreSession, TranscriptPage } from "../src/core-bridge.ts";
@@ -41,7 +42,7 @@ interface HarnessOptions {
   remoteCanvas?: unknown;
   listSessions?: unknown[];
   contexts?: CoreContext[];
-  entries?: unknown[];
+  items?: unknown[];
   savedCanvas?: boolean;
   welcome?: boolean;
   connectionReturn?: boolean;
@@ -153,12 +154,11 @@ export async function harness(opts: HarnessOptions): Promise<Harness> {
       if (opts.holdRuntimeConfig) await runtimeHeld;
       return Response.json({
         scopeId: new URL(path, "http://localhost").searchParams.get("scopeId") ?? "personal:tester",
-        approvedHarnesses: [],
-        modelsByHarness: {},
+        models: [],
         modelCatalog: {},
-        orgDefault: { harnessId: "pi", modelId: "m", revision: 1 },
+        orgDefault: { modelId: "m", revision: 1 },
         scopeOverride: null,
-        effective: { harnessId: "pi", modelId: "m" },
+        effective: { modelId: "m" },
         upgradeAvailable: false,
       });
     }
@@ -173,6 +173,11 @@ export async function harness(opts: HarnessOptions): Promise<Harness> {
       if (opts.holdApprovals) await approvalsHeld;
       const sessionId = decodeURIComponent(path.split("/")[3] ?? "");
       return Response.json({ approvals: opts.approvals?.(sessionId) ?? [] });
+    }
+    if (path.startsWith("/api/sessions/") && path.endsWith("/side-chats")) {
+      const sourceId = decodeURIComponent(path.split("/")[3] ?? "");
+      const all = (opts.listSessions ?? []) as CoreSession[];
+      return Response.json({ sessions: all.filter((row) => row.sideChat && row.forkedFrom?.sessionId === sourceId) });
     }
     if (path.startsWith("/api/sessions/") && path.endsWith("/children")) {
       const all = (opts.listSessions ?? []) as CoreSession[];
@@ -205,16 +210,17 @@ export async function harness(opts: HarnessOptions): Promise<Harness> {
         const seqs = older ? [10, 11] : [80, 81];
         return Response.json({
           session,
-          entries: seqs.map((seq) => ({
-            seq,
-            type: seq % 2 ? "assistant" : "user",
-            createdAt: Date.now(),
-            payload: { text: `Linked QA message ${seq}` },
-          })),
-          earlierEntries: older ? 0 : 80,
+          items: seqs.map((seq) =>
+            item(seq % 2 ? "AgentMessage" : "UserMessage", {
+              seq,
+              createdAt: Date.now(),
+              text: `Linked QA message ${seq}`,
+            }),
+          ),
+          earlierItems: older ? 0 : 80,
         });
       }
-      return Response.json({ session, entries: opts.entries ?? [] });
+      return Response.json({ session, items: opts.items ?? [] });
     }
     if (path.startsWith("/api/sessions?")) {
       await sessionsHeld;

@@ -24,11 +24,13 @@ import { buildApp } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { runNowSettled } from "./support/settle.ts";
 import { singleProcessDeps } from "./support/single-process.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
+import { testMap, testDeployBackings, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { isAgentReply } from "../src/sessions/items.ts";
 
 test("ProjectStore atomically maintains a managed-group roster", async () => {
   let at = 10;
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "p1", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "p1", now: () => at++ });
   const project = await projects.create({ name: "  Launch Cohort  ", ownerId: "owner" });
   const initialVersion = await projects.version(projectGroupRef(project.id));
   assert.equal(project.name, "Launch Cohort");
@@ -86,7 +88,7 @@ test("session lists check each project once per request and observe membership c
 
 test("ProjectStore rename is owner-only and cleans the name", async () => {
   let at = 100;
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "pr", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "pr", now: () => at++ });
   const project = await projects.create({ name: "Before", ownerId: "owner" });
   const versionBefore = await projects.version(projectGroupRef(project.id));
   assert.equal((await projects.rename(project.id, "mallory", "Hijacked")).status, "forbidden");
@@ -108,7 +110,7 @@ test("ProjectStore rename is owner-only and cleans the name", async () => {
 
 test("ProjectStore slack-channel link is member-managed and not a roster change", async () => {
   let at = 500;
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "sl", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "sl", now: () => at++ });
   const project = await projects.create({ name: "Linked", ownerId: "owner" });
   await projects.addMember(project.id, "owner", "member");
   const groupRef = projectGroupRef(project.id);
@@ -151,7 +153,7 @@ test("ProjectStore slack-channel link is member-managed and not a roster change"
 
 test("ProjectStore derives membership from the linked channel roster", async () => {
   let at = 900;
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "dr", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "dr", now: () => at++ });
   const project = await projects.create({ name: "Derived", ownerId: "owner" });
   const groupRef = projectGroupRef(project.id);
 
@@ -188,7 +190,7 @@ test("ProjectStore derives membership from the linked channel roster", async () 
 });
 
 test("managed groups override Slack membership and historical sessions grant no access", async () => {
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "managed" });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "managed" });
   const project = await projects.create({ name: "Managed", ownerId: "owner" });
   const managedScope = projectScopeId(project.id);
   const deps = {
@@ -428,10 +430,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     (await built.sessions.listByParticipant("member")).find((session) => session.id === first.id)?.title,
     (await built.sessions.get(first.id))?.title,
   );
-  assert.match(
-    JSON.stringify((await built.app.getSessionForViewer(first.id, "member"))?.entries),
-    /secret-before-join/,
-  );
+  assert.match(JSON.stringify((await built.app.getSessionForViewer(first.id, "member"))?.items), /secret-before-join/);
   assert.equal(await built.app.managesScope("member", scope), true);
   assert.ok(await built.app.listScopeResources("member", scope));
   assert.deepEqual(await built.app.listSessionApprovals(pendingBeforeJoin.sessionId!, "member"), []);
@@ -449,10 +448,10 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     approval: { requestId: pendingApproval.requestId, approved: true },
   });
   assert.equal(forgedApproval.status, "refused");
-  const deployAcl = createAclStore();
+  const deployAcl = createAclStore(createPostgresGrantStore(testDatabaseUrl()));
   const deploy = createDeployService({
     ...singleProcessDeps(),
-    deployStore: createDeployStore(),
+    deployStore: createDeployStore(testDeployBackings()),
     provider: {
       profile: { managedScaleToZero: false },
       apply: async () => ({ host: "127.0.0.1", port: 19999 }),
@@ -528,8 +527,8 @@ test("Project routes use ordinary group sessions with the durable roster as auth
 
   const forked = await built.app.forkSession(first.id, "owner");
   assert.ok(forked);
-  assert.match(JSON.stringify(forked.entries), /secret-before-join/);
-  assert.match(JSON.stringify(forked.entries), /after joining/);
+  assert.match(JSON.stringify(forked.items), /secret-before-join/);
+  assert.match(JSON.stringify(forked.items), /after joining/);
   assert.equal((await built.sessions.get(forked.session.id))?.title ?? null, null);
 
   const appendForFork = built.sessions.appendMany.bind(built.sessions);
@@ -542,13 +541,13 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     forkCopyStarted = resolve;
   });
   let copyingSessionId: string | undefined;
-  built.sessions.appendMany = async (lease, entries) => {
-    if (!copyingSessionId && lease.sessionId !== first.id && lease.sessionId !== forked.session.id) {
-      copyingSessionId = lease.sessionId;
+  built.sessions.appendMany = async (writer, items) => {
+    if (!copyingSessionId && writer.sessionId !== first.id && writer.sessionId !== forked.session.id) {
+      copyingSessionId = writer.sessionId;
       forkCopyStarted();
       await forkCopyReleased;
     }
-    return appendForFork(lease, entries);
+    return appendForFork(writer, items);
   };
   const racingForkPromise = built.app.forkSession(first.id, "owner");
   await forkCopyStart;
@@ -566,10 +565,10 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.equal(racingFork.session.id, copyingSessionId);
   const ownerForkView = await built.app.getSessionForViewer(racingFork.session.id, "owner");
   const memberForkView = await built.app.getSessionForViewer(racingFork.session.id, "member");
-  assert.match(JSON.stringify(ownerForkView?.entries), /after joining/);
-  assert.match(JSON.stringify(memberForkView?.entries), /after joining/);
+  assert.match(JSON.stringify(ownerForkView?.items), /after joining/);
+  assert.match(JSON.stringify(memberForkView?.items), /after joining/);
   assert.match(
-    JSON.stringify((await built.app.getSessionForViewer(racingFork.session.id, "outsider"))?.entries),
+    JSON.stringify((await built.app.getSessionForViewer(racingFork.session.id, "outsider"))?.items),
     /after joining/,
   );
   assert.equal((await built.app.removeProjectMember(project.id, "owner", "outsider")).status, "ok");
@@ -577,30 +576,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   const continuedForkRequest = (await built.sessions.listLlmRequests(racingFork.session.id)).at(-1)!;
   assert.match(JSON.stringify(continuedForkRequest.promptEnvelope), /after joining/);
 
-  const participantOrder: string[] = [];
-  const acquireLease = built.sessions.acquireLease.bind(built.sessions);
-  const addParticipantForOrder = built.sessions.addParticipant.bind(built.sessions);
-  built.sessions.acquireLease = async (sessionId, holder) => {
-    const attempt = await acquireLease(sessionId, holder);
-    participantOrder.push(`lease:${sessionId}`);
-    return attempt;
-  };
-  built.sessions.addParticipant = async (sessionId, principalId, title) => {
-    participantOrder.push(`participant:${sessionId}:${principalId}`);
-    return addParticipantForOrder(sessionId, principalId, title);
-  };
-  try {
-    assert.equal((await turn("owner", "web:owner:second")).status, "ok");
-  } finally {
-    built.sessions.acquireLease = acquireLease;
-    built.sessions.addParticipant = addParticipantForOrder;
-  }
-  const leaseIndex = participantOrder.findIndex((event) => event.startsWith("lease:"));
-  const participantIndex = participantOrder.findIndex((event) => event.startsWith("participant:"));
-  assert.ok(
-    leaseIndex >= 0 && participantIndex > leaseIndex,
-    "Project participant reconciliation happens only after the lease",
-  );
+  assert.equal((await turn("owner", "web:owner:second")).status, "ok");
   const projectSessions = (await built.sessions.scanAll()).filter((session) => session.scopeId === scope);
   assert.equal(projectSessions.length, 6);
   for (const session of projectSessions) {
@@ -617,7 +593,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
         audience: [{ externalId: "outsider" }],
       },
       text: "background project work",
-      triggered: true,
+      origin: { kind: "automation" },
     });
   assert.equal((await background()).status, "ok");
   const removableApprovalThread = "web:member:approval-to-cancel";
@@ -761,7 +737,7 @@ test("a member added mid-turn sees the thread but never the prior roster's outpu
     await turnPaused;
     const session = await built.sessions.getByThread(threadRef);
     assert.ok(session);
-    assert.match(JSON.stringify(await built.sessions.getEntries(session.id)), /old-roster-prompt/);
+    assert.match(JSON.stringify(await built.sessions.getItems(session.id)), /old-roster-prompt/);
 
     const added = await built.app.addProjectMember(project.id, "owner", "late-member");
     assert.equal(added.status, "ok");
@@ -772,13 +748,10 @@ test("a member added mid-turn sees the thread but never the prior roster's outpu
     assert.match(result.reason ?? "", /membership changed/);
     const lateView = await built.app.getSessionForViewer(session.id, "late-member");
     assert.ok(lateView);
-    assert.match(JSON.stringify(lateView.entries), /old-roster-prompt/);
+    assert.match(JSON.stringify(lateView.items), /old-roster-prompt/);
+    assert.equal(lateView.items.some(isAgentReply), false);
     assert.equal(
-      lateView.entries.some((entry) => entry.type === "assistant"),
-      false,
-    );
-    assert.equal(
-      (await built.sessions.getEntries(session.id)).some((entry) => entry.type === "assistant"),
+      (await built.sessions.getItems(session.id)).some((entry) => entry.kind === "AgentMessage"),
       false,
     );
   } finally {
@@ -845,7 +818,7 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
         audience: [],
       },
       text: `!security-risk ${marker}`,
-      unprompted: true,
+      origin: { kind: "ambient" },
       ...(overheard
         ? {
             overheard: [
@@ -868,26 +841,25 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
       audience: [],
     },
     text: "!security-risk initial-marker",
-    unprompted: true,
+    origin: { kind: "ambient" },
     approval: { requestId: quarantined.pendingApprovals![0]!.requestId, approved: false },
   });
   assert.equal(denied.status, "refused");
   const session = await built.sessions.getByThread(threadRef);
   assert.ok(session);
   assert.deepEqual(new Set(await built.sessions.participantsOf(session.id)), new Set(["owner", "member"]));
-  const entriesBeforeRace = await built.sessions.getEntries(session.id);
+  const entriesBeforeRace = await built.sessions.getItems(session.id);
   const llmRequestsBeforeRace = await built.sessions.listLlmRequests(session.id);
 
-  const originalAcquireLease = built.sessions.acquireLease.bind(built.sessions);
+  const originalGetOrCreate = built.sessions.getOrCreateByThread.bind(built.sessions);
   let changed = false;
-  built.sessions.acquireLease = async (sessionId, holder) => {
-    const attempt = await originalAcquireLease(sessionId, holder);
-    if (!changed && sessionId === session.id) {
-      assert.ok(attempt.lease);
+  built.sessions.getOrCreateByThread = async (...args) => {
+    const opened = await originalGetOrCreate(...args);
+    if (!changed && opened.id === session.id) {
       changed = true;
       assert.equal((await built.app.addProjectMember(project.id, "owner", "late-member")).status, "ok");
     }
-    return attempt;
+    return opened;
   };
 
   try {
@@ -895,15 +867,15 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
     assert.equal(raced.status, "refused");
     assert.match(raced.reason ?? "", /membership changed/);
     assert.equal(changed, true);
-    assert.deepEqual(await built.sessions.getEntries(session.id), entriesBeforeRace);
+    assert.deepEqual(await built.sessions.getItems(session.id), entriesBeforeRace);
     assert.deepEqual(await built.sessions.listLlmRequests(session.id), llmRequestsBeforeRace);
-    assert.doesNotMatch(JSON.stringify(await built.sessions.visibleEntries(session.id, "late-member")), /race-marker/);
+    assert.doesNotMatch(JSON.stringify(await built.sessions.visibleItems(session.id, "late-member")), /race-marker/);
     assert.deepEqual(
       new Set(await built.sessions.participantsOf(session.id)),
       new Set(["owner", "member", "late-member"]),
     );
   } finally {
-    built.sessions.acquireLease = originalAcquireLease;
+    built.sessions.getOrCreateByThread = originalGetOrCreate;
   }
 });
 
@@ -933,7 +905,7 @@ test("a member added to a Project inherits the chats that predate them", async (
   assert.ok(row, "a chat that predates the member must appear in their conversation list");
   assert.equal(row.title, "Pre-join chat", "the joiner sees the chat's real title, not a blanked one");
   const view = await built.app.getSessionForViewer(session.id, "member");
-  assert.match(JSON.stringify(view?.entries), /BEFORE_JOIN_TOPIC/, "pre-join transcript must be readable");
+  assert.match(JSON.stringify(view?.items), /BEFORE_JOIN_TOPIC/, "pre-join transcript must be readable");
 
   assert.equal(
     (
@@ -1279,7 +1251,7 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
 });
 
 test("ProjectStore delete erases the record rather than emptying its roster, so the group ref stops answering", async () => {
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "del" });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "del" });
   const project = await projects.create({ name: "Doomed", ownerId: "owner" });
   await projects.addMember(project.id, "owner", "member");
   const removed = await projects.remove(project.id, "owner");
@@ -1292,7 +1264,7 @@ test("ProjectStore delete erases the record rather than emptying its roster, so 
 });
 
 test("ProjectStore delete refuses a member who does not own the project", async () => {
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "shared" });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "shared" });
   const project = await projects.create({ name: "Shared", ownerId: "owner" });
   await projects.addMember(project.id, "owner", "member");
   assert.equal((await projects.remove(project.id, "member")).status, "forbidden");
@@ -1300,13 +1272,13 @@ test("ProjectStore delete refuses a member who does not own the project", async 
 });
 
 test("ProjectStore delete reports not_found instead of ok for an id it never stored", async () => {
-  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "absent" });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "absent" });
   assert.equal((await projects.remove("missing", "owner")).status, "not_found");
 });
 
 test("ProjectStore delete refuses an owner who has been deactivated", async () => {
   const active = new Set(["owner"]);
-  const projects = createProjectStore(createMemoryMap(), {
+  const projects = createProjectStore(testMap(), {
     ...singleProcessDeps(),
     id: () => "frozen",
     isActiveMember: (p) => active.has(p),
@@ -1372,7 +1344,7 @@ test("a non-owner's delete-project request is refused instead of removing someon
 });
 
 test("ProjectStore delete reports not_found for a project that belongs to another org", async () => {
-  const backing = createMemoryMap<Project>();
+  const backing = testMap<Project>();
   const foreign: Project = {
     id: "elsewhere",
     orgId: "some-other-org",
@@ -1505,7 +1477,7 @@ test("Slack conversations in a project's home channel live in the project worksp
   const slackTurn = (actor: string, threadRef: string, channelRef = "C-ENG") =>
     built.app.turn({
       surface: "slack",
-      liveActor: true,
+      origin: { kind: "human" },
       actor: { externalId: actor },
       conversation: {
         kind: "channel",
@@ -1575,7 +1547,7 @@ test("Slack conversations in a project's home channel live in the project worksp
 
   const guestInChannel = await built.app.turn({
     surface: "slack",
-    liveActor: true,
+    origin: { kind: "human" },
     actor: { externalId: "chan-pal" },
     conversation: {
       kind: "channel",
@@ -1592,7 +1564,7 @@ test("Slack conversations in a project's home channel live in the project worksp
     actor: { externalId: "system:ambient:default-org" },
     conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "slack:C-ENG:ambient:6.0", audience: [] },
     text: "ambient wake",
-    triggered: true,
+    origin: { kind: "automation" },
   });
   assert.equal(ambient.status, "ok");
   assert.equal((await built.sessions.getByThread("slack:C-ENG:ambient:6.0"))?.scopeId, project.scopeId);
@@ -1617,7 +1589,7 @@ test("Slack conversations in a project's home channel live in the project worksp
     actor: { externalId: "system:ambient:default-org" },
     conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "slack:C-ENG:ambient:6.5", audience: [] },
     text: "ambient wake with a guest in the channel",
-    triggered: true,
+    origin: { kind: "automation" },
   });
   assert.equal(ambientWithGuest.status, "refused", "the ambient worker never brings project content to guests");
   await built.directory.replaceChannels(channels, [
@@ -1632,7 +1604,7 @@ test("Slack conversations in a project's home channel live in the project worksp
     actor: { externalId: "owner" },
     conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "cron:channel-owned:1", audience: [] },
     text: "scheduled work owned by the channel",
-    triggered: true,
+    origin: { kind: "automation" },
   });
   assert.equal(channelCron.status, "ok");
   assert.equal(
@@ -1693,7 +1665,7 @@ test("a queued home-channel turn is refused once the project roster changes", as
 
   const queued = await built.app.turn({
     surface: "slack",
-    liveActor: true,
+    origin: { kind: "human" },
     actor: { externalId: "chan-pal" },
     conversation: {
       kind: "channel",

@@ -1,6 +1,8 @@
-import { errMessage } from "../util/errors.ts";
+import { createSelfApiCall, type SelfApiResponse } from "./self-api.ts";
 import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
+import { isObj } from "../util/objects.ts";
+import { compactItem, type Item } from "../sessions/items.ts";
 
 const string = Type.String();
 const optionalString = Type.Optional(string);
@@ -87,7 +89,6 @@ export const adminOperations = {
     "/sessions/:id/llm",
     scopedId,
   ),
-  runs: operation("Read run history.", "GET", "/runs", scope),
   files: operation("List stored files, optionally matching q.", "GET", "/files", { ...scope, q: optionalString }),
   file: operation("Read a stored text file.", "GET", "/files/read", scopedId),
   upload_file: operation("Register a staged blob as a scope file.", "POST", "/files/upload", {
@@ -152,6 +153,15 @@ export const adminOperations = {
     value: object,
   }),
   reset_user: operation("Reset a user's onboarding data (destructive).", "POST", "/users/:id/reset", { id: string }),
+  offboard_user: operation(
+    "Offboard a departed person: preview by default, value.apply true to act. See the admin skill.",
+    "POST",
+    "/users/:id/offboard",
+    { id: string, value: Type.Optional(Type.Object({ apply: Type.Boolean() }, { additionalProperties: false })) },
+  ),
+  reactivate_user: operation("Turn a deactivated person's sign-in back on.", "POST", "/users/:id/reactivate", {
+    id: string,
+  }),
   sandboxes: operation("List a scope's sandboxes.", "GET", "/sandboxes/:scope", scope),
   create_sandbox: operation("Create a sandbox in a scope.", "POST", "/sandboxes/:scope", {
     ...scope,
@@ -218,12 +228,6 @@ export const adminOperations = {
     "/model-registry/:id",
     { id: string, value: object },
   ),
-  auto_flagger_test: operation(
-    "Test a candidate security screener on recent samples (billable).",
-    "POST",
-    "/scopes/:scope/auto-flagger/test",
-    { ...scope, value: object },
-  ),
   shadow_deliveries: operation("Read shadow-delivery diagnostics.", "GET", "/deliveries/shadow", scope),
   slack_mirror: operation("List mirrored Slack containers.", "GET", "/slack-mirror", scope),
   slack_messages: operation("Read mirrored Slack messages.", "GET", "/slack-mirror/messages", {
@@ -256,13 +260,10 @@ export interface AdminToolAccess {
   operationsAvailable: boolean;
 }
 
-type AdminCall = (
-  input: Record<string, unknown>,
-  signal?: AbortSignal,
-) => Promise<{ status: number; body: unknown; requestId?: string }>;
+type AdminCall = (input: Record<string, unknown>, signal?: AbortSignal) => Promise<SelfApiResponse>;
 
 export function createAdminCall(baseUrl: string, capability: string): AdminCall {
-  while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
+  const request = createSelfApiCall(baseUrl, capability);
   return async (input, signal) => {
     const { action, retrySafe: _retrySafe, ...params } = input;
     const op = Object.hasOwn(adminOperations, String(action))
@@ -279,32 +280,13 @@ export function createAdminCall(baseUrl: string, capability: string): AdminCall 
       if (key === "value") continue;
       if (path.includes(`:${key}`)) {
         const segment = String(value);
-        if (!segment || segment === "." || segment === "..") throw new Error("Invalid admin resource identifier");
+        if (!segment) throw new Error("Invalid admin resource identifier");
         path = path.replace(`:${key}`, encodeURIComponent(segment));
       } else query.set(key === "auditAction" ? "action" : key, String(value));
     }
-    const response = await fetch(`${baseUrl}/v1/admin${path}?${query}`, {
-      method: op.method,
-      headers: { "x-agent-capability": capability, "content-type": "application/json" },
-      ...(params.value !== undefined ? { body: JSON.stringify(params.value) } : {}),
-      redirect: "error",
-      signal,
-    });
-    const requestId = response.headers.get("x-request-id") ?? response.headers.get("request-id") ?? undefined;
-    const result = { status: response.status, ...(requestId ? { requestId } : {}) };
-    let raw: string;
-    try {
-      raw = await response.text();
-    } catch (error) {
-      throw new Error(
-        `Admin HTTP ${response.status}${requestId ? ` request ${requestId}` : ""}: ${errMessage(error)}`,
-        { cause: error },
-      );
-    }
-    try {
-      return { ...result, body: JSON.parse(raw) as unknown };
-    } catch {
-      return { ...result, body: raw };
-    }
+    const response = await request(op.method, `/v1/admin${path}?${query}`, params.value, signal);
+    if (action === "session" && isObj(response.body) && Array.isArray(response.body.items))
+      return { ...response, body: { ...response.body, items: (response.body.items as Item[]).map(compactItem) } };
+    return response;
   };
 }

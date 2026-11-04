@@ -8,18 +8,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildApp } from "./support/build-app.ts";
 import type { Config } from "../src/config.ts";
-import { createAgentTools, type ToolContextRef } from "../src/harness/agent-tools.ts";
+import { createAgentTools, type ToolContextRef } from "../src/agent/agent-tools.ts";
 import { createToolContext, type ToolContext, type ToolContextDeps } from "../src/tools/primitives.ts";
-import { scopeId, type TurnRequest, type WorkspaceLayer } from "../src/types.ts";
+import { scopeId, type TurnRequest } from "../src/types.ts";
 import type { Sandbox, SandboxHandle } from "../src/sandbox/sandbox.ts";
 import { testConfig } from "./support/test-config.ts";
+import type { NewItem } from "../src/sessions/items.ts";
 
 const scopedHandle: SandboxHandle = { id: "scoped-box", rootDir: "/workspace" };
 const scratchHandle: SandboxHandle = { id: "scratch-box", rootDir: "/workspace", scratch: true };
 
 function routingCtx(extra: Partial<ToolContextDeps> = {}) {
   const calls = { provision: 0, scratch: 0, ranOn: [] as string[] };
-  const layers: WorkspaceLayer[] = [{ scopeId: scopeId("personal", "U1"), mountPath: "", mode: "rw" }];
   const sandbox = {
     async run(handle: SandboxHandle) {
       calls.ranOn.push(handle.id);
@@ -36,11 +36,11 @@ function routingCtx(extra: Partial<ToolContextDeps> = {}) {
       calls.scratch++;
       return scratchHandle;
     },
-    layers,
+    writableScopeId: scopeId("personal", "U1"),
+    readOnlyScopeIds: [],
     commandPolicy: () => ({ mode: "denylist", rules: [] }),
     authorizeCommand: () => false,
     grantedHandles: [],
-    workspace: {} as never,
     deploy: {} as never,
     acl: {} as never,
     createdBy: "U1",
@@ -55,6 +55,8 @@ test("execute routes scratch:true to the scratch box and default to the scoped b
   assert.deepEqual({ ...calls }, { provision: 1, scratch: 0, ranOn: ["scoped-box"] });
   await ctx.execute("echo hi", { scratch: true });
   assert.deepEqual({ ...calls }, { provision: 1, scratch: 1, ranOn: ["scoped-box", "scratch-box"] });
+  await assert.rejects(ctx.execute("echo hi", { scratch: true, sandboxId: "box" }), /one computer/);
+  assert.deepEqual(calls.ranOn, ["scoped-box", "scratch-box"]);
 });
 
 test("execute scratch:true without a wired scratch path fails loudly, never silently scoped", async () => {
@@ -93,7 +95,6 @@ test("scope defaults to the durable scoped box; scratch is an explicit opt-in", 
     "timeout_seconds",
     "credentials",
     "scope",
-    "durable",
     "retrySafe",
   ]);
 
@@ -113,47 +114,27 @@ test("scope defaults to the durable scoped box; scratch is an explicit opt-in", 
   await call(execute, {
     command: "echo hi",
     scope: "scoped",
-    durable: true,
     timeout_seconds: 9,
     purpose: "Run test command",
   });
   assert.deepEqual(seen.at(-1)!.opts, { timeoutSeconds: 9 });
 });
 
-test("unsupported scope/durable pairings return a crisp [error] without executing", async () => {
-  const { tc, seen } = sinkToolContext();
-  const [execute] = createAgentTools({ current: tc });
-
-  const e1 = textOf(
-    await call(execute, { command: "echo hi", scope: "scratch", durable: true, purpose: "Run test command" }),
-  );
-  assert.match(e1, /\[error\] a scratch box cannot be made durable yet/);
-
-  const e2 = textOf(
-    await call(execute, { command: "echo hi", scope: "scoped", durable: false, purpose: "Run test command" }),
-  );
-  assert.match(e2, /\[error\] the scoped computer is always durable today/);
-
-  assert.equal(seen.length, 0, "invalid pairings never reach the sandbox");
-});
-
 test("the tool_call/tool_result entries record which box ran the command", async () => {
-  const emitted: Array<{ type: string; payload: { tool?: string; scope?: string } }> = [];
+  const emitted: string[] = [];
   const { tc } = sinkToolContext();
   const ref: ToolContextRef = {
     current: tc,
-    emit: (e) => {
-      emitted.push(e as never);
+    emit: async (item) => {
+      emitted.push(`${item.kind}:${String(item.body?.scope)}`);
+      return undefined;
     },
     scopeLabel: scopeId("personal", "U1"),
   };
   const [execute] = createAgentTools(ref);
   await call(execute, { command: "echo hi", scope: "scratch", purpose: "Run test command" });
   await call(execute, { command: "echo hi", purpose: "Run test command" });
-  assert.deepEqual(
-    emitted.map((e) => `${e.type}:${e.payload.scope}`),
-    ["tool_call:scratch", "tool_result:scratch", "tool_call:scoped", "tool_result:scoped"],
-  );
+  assert.deepEqual(emitted, ["ToolCall:scratch", "ToolResult:scratch", "ToolCall:scoped", "ToolResult:scoped"]);
 });
 
 async function freshApp(extra: Partial<Config> = {}) {
@@ -256,7 +237,7 @@ test("execute exposes only requested keychain environment values to one command"
   assert.equal(scopedHandle.env, undefined, "command credentials never mutate SandboxHandle");
 });
 
-test("execute rejects unavailable, conflicting, and reached credential requests", async () => {
+test("execute rejects unavailable and conflicting credential requests", async () => {
   const { ctx } = routingCtx({
     commandCredentials: [
       { handle: "kc_one12345678", env: [{ key: "TOKEN", value: "one" }] },
@@ -268,10 +249,6 @@ test("execute rejects unavailable, conflicting, and reached credential requests"
   await assert.rejects(
     ctx.execute("true", { credentials: ["kc_one12345678", "kc_two12345678"] }),
     /conflicting environment key/,
-  );
-  await assert.rejects(
-    ctx.execute("true", { reachTarget: "#other", credentials: ["kc_one12345678"] }),
-    /scoped, scratch, or owner computers/,
   );
 });
 
@@ -304,28 +281,9 @@ test("execute refuses a credential that would override the computer's own enviro
   assert.equal(ran, 1);
 });
 
-test("execute schema lists exact command credential handles", async () => {
-  const { tc, seen } = sinkToolContext();
-  const [execute] = createAgentTools({ current: tc }, { commandCredentialHandles: ["kc_github12345"] });
-  assert.deepEqual(schemaProps(execute!), [
-    "command",
-    "background",
-    "sandbox_id",
-    "purpose",
-    "timeout_seconds",
-    "credentials",
-    "scope",
-    "durable",
-    "retrySafe",
-  ]);
-
-  await call(execute, { command: "gh api user", credentials: ["kc_github12345"], purpose: "Run test command" });
-  assert.deepEqual(seen.at(-1)?.opts, { credentials: ["kc_github12345"] });
-});
-
 test("execute masks credential output before model delivery, screening, and transcript logging", async () => {
   const secret = "execution-secret-123456";
-  const emitted: unknown[] = [];
+  const emitted: NewItem[] = [];
   const screened: unknown[] = [];
   const { ctx } = routingCtx({
     sandbox: {
@@ -335,20 +293,17 @@ test("execute masks credential output before model delivery, screening, and tran
     } as unknown as Sandbox,
     commandCredentials: [{ handle: "kc_test123456", env: [{ key: "TOKEN", value: secret }] }],
   });
-  const [execute] = createAgentTools(
-    {
-      current: ctx,
-      scopeLabel: scopeId("personal", "U1"),
-      emit: async (entry) => {
-        emitted.push(entry);
-      },
-      screenToolResult: async (input) => {
-        screened.push(input);
-        return { outcome: "allow" };
-      },
+  const [execute] = createAgentTools({
+    current: ctx,
+    scopeLabel: scopeId("personal", "U1"),
+    emit: async (entry) => {
+      emitted.push(entry);
     },
-    { commandCredentialHandles: ["kc_test123456"] },
-  );
+    screenToolResult: async (input) => {
+      screened.push(input);
+      return { outcome: "allow" };
+    },
+  });
   const result = await call(execute, {
     command: "diagnose",
     credentials: ["kc_test123456"],
@@ -360,12 +315,7 @@ test("execute masks credential output before model delivery, screening, and tran
   assert.match(textOf(result), /<redacted:credential>/);
   assert.match(textOf(result), /exit 0/);
   assert.equal(screened.length, 1);
-  assert.ok(
-    emitted.some((entry) => {
-      const e = entry as { type?: string; payload?: { isError?: boolean; code?: number } };
-      return e.type === "tool_result" && e.payload?.isError === false && e.payload?.code === 0;
-    }),
-  );
+  assert.ok(emitted.some((item) => item.kind === "ToolResult" && item.isError === false && item.body?.code === 0));
 });
 
 test("execute checks only the current execution environment, including inherited credentials", async () => {
@@ -408,7 +358,7 @@ test("execute replaces credential-bearing provider errors without retaining the 
 
 test("execute records a safe provider-error result for native replay", async () => {
   const secret = "provider-secret-12345";
-  const entries: unknown[] = [];
+  const entries: NewItem[] = [];
   const { ctx } = routingCtx({
     provision: async () => ({ ...scopedHandle, env: { TOKEN: secret } }),
     sandbox: {
@@ -427,7 +377,7 @@ test("execute records a safe provider-error result for native replay", async () 
   const result = await call(execute, { command: "diagnose", purpose: "Run test command" });
   assert.match(textOf(result), /<redacted:credential>/);
   assert.ok(!JSON.stringify({ result, entries }).includes(secret));
-  assert.ok(entries.some((entry) => (entry as { type?: string }).type === "tool_result"));
+  assert.ok(entries.some((item) => item.kind === "ToolResult"));
 });
 
 test("execute respects secret metadata even for configuration-named credentials", async () => {
@@ -450,10 +400,13 @@ test("execute respects secret metadata even for configuration-named credentials"
   assert.equal((await ctx.execute("diagnose", { credentials: ["kc_config1234"] })).stdout, "<redacted:credential>");
 });
 
-test("owner execute masks selected credentials and inherited proxy credentials", async () => {
+test("rerouted scratch execute masks selected credentials and inherited proxy credentials", async () => {
   const { ctx } = routingCtx({
-    provisionOwnerAuth: async () => ({ ...scopedHandle, env: { HTTPS_PROXY: "https://user:proxy-secret@proxy.test" } }),
-    commandCredentials: [{ handle: "owner-token", scope: "owner", env: [{ key: "TOKEN", value: "owner-secret" }] }],
+    provisionScratch: async () => ({
+      ...scopedHandle,
+      env: { HTTPS_PROXY: "https://user:proxy-secret@proxy.test" },
+    }),
+    commandCredentials: [{ handle: "owner-token", scratchOnly: true, env: [{ key: "TOKEN", value: "owner-secret" }] }],
     sandbox: {
       async run() {
         return { stdout: "owner-secret https://user:proxy-secret@proxy.test", stderr: "", code: 0, timedOut: false };
@@ -461,7 +414,7 @@ test("owner execute masks selected credentials and inherited proxy credentials",
     } as unknown as Sandbox,
   });
   assert.equal(
-    (await ctx.execute("diagnose", { ownerAuth: true, credentials: ["owner-token"] })).stdout,
+    (await ctx.execute("diagnose", { credentials: ["owner-token"] })).stdout,
     "<redacted:credential> <redacted:credential>",
   );
 });
@@ -473,7 +426,6 @@ test("scratch credentials are selected per command and masked before returning",
     commandCredentials: [
       { handle: "selected", env: [{ key: "TOKEN", value: "selected-secret" }] },
       { handle: "unselected", env: [{ key: "OTHER_TOKEN", value: "other-secret" }] },
-      { handle: "owner", scope: "owner", env: [{ key: "OWNER_TOKEN", value: "owner-secret" }] },
     ],
     sandbox: {
       async run(handle: SandboxHandle) {
@@ -488,7 +440,6 @@ test("scratch credentials are selected per command and masked before returning",
   assert.equal(environments[0]?.OTHER_TOKEN, undefined);
   await ctx.execute("env", { scratch: true });
   assert.equal(environments[1]?.TOKEN, undefined);
-  await assert.rejects(ctx.execute("env", { scratch: true, credentials: ["owner"] }), /requires scope:owner/);
 });
 
 function turnBoxes(sandbox: Partial<Sandbox>, transferId = "turn-a") {
@@ -508,10 +459,8 @@ function turnBoxes(sandbox: Partial<Sandbox>, transferId = "turn-a") {
     memoryScopeId: scopeId("channel", "C1"),
     connectorEnv: { AGENT_API_TOKEN: "scope-capability" },
     resolution: {
-      layers: [
-        { scopeId: scopeId("channel", "C1"), mode: "rw", mountPath: "" },
-        { scopeId: scopeId("org", "global"), mode: "ro", mountPath: "global" },
-      ],
+      writableScopeId: scopeId("channel", "C1"),
+      readOnlyScopeIds: [scopeId("org", "global")],
     },
   } as unknown as TurnSandboxContext);
   return { boxes, events, errors };
@@ -540,11 +489,8 @@ test("scratch provisioning is singleflight within a turn and isolated across tur
   assert.equal(a, b);
   assert.notEqual(a.id, c.id);
   assert.equal(provisions.length, 2);
-  for (const [layers, opts] of provisions) {
-    assert.deepEqual(
-      layers.map((layer) => layer.mountPath),
-      ["global"],
-    );
+  for (const [owner, opts] of provisions) {
+    assert.equal(owner, scopeId("channel", "C1"));
     assert.deepEqual(opts?.env, { AGENT_API_TOKEN: "scope-capability" });
   }
   await first.boxes.reclaimBox();
@@ -579,7 +525,6 @@ test("reclaim waits for in-flight scratch creation before destroying its handle"
   ready.resolve(scratchHandle);
   await Promise.all([provision, reclaim]);
   assert.deepEqual(destroyed, [scratchHandle.id]);
-  assert.equal(boxes.scratchBox.handle, null);
 });
 
 test("scratch destruction failures keep their cause and retain the handle for retry", async () => {
@@ -605,7 +550,7 @@ test("scratch destruction failures keep their cause and retain the handle for re
     return true;
   });
   assert.equal(attempts, 3);
-  assert.equal(boxes.scratchBox.handle, scratchHandle);
+  assert.equal(await boxes.provisionScratch(), scratchHandle);
   assert.equal(events.filter((event) => event.action === "sandbox.scratch.release_failed").length, 1);
   assert.equal(events.filter((event) => event.action === "sandbox.scratch.released").length, 0);
   assert.equal(
@@ -615,7 +560,9 @@ test("scratch destruction failures keep their cause and retain the handle for re
   assert.equal(errors.length, 1);
   fail = false;
   await boxes.reclaimBox();
-  assert.equal(boxes.scratchBox.handle, null);
+  assert.equal(attempts, 4);
+  await boxes.reclaimBox();
+  assert.equal(attempts, 4);
 });
 
 test("failed scratch provisioning is audited with its error and can retry", async () => {
@@ -668,14 +615,12 @@ for (const recovers of [true, false]) {
       return true;
     });
     await assert.rejects(boxes.provisionScratch(), /cleanup is still pending/);
-    assert.equal(boxes.scratchBox.handle, null);
-    assert.equal(boxes.scratchBox.pending?.id, partial.id);
     if (recovers) await boxes.reclaimBox();
     else await assert.rejects(boxes.reclaimBox(), /Disposable sandbox destruction failed/);
     const failure = events.find((event) => event.action === "sandbox.scratch.provision_failed")!;
     assert.equal(JSON.parse(failure.detail!).sandboxId, partial.id);
     assert.equal(JSON.parse(failure.detail!).backend, "local");
     assert.equal(events.at(-1)?.action, `sandbox.scratch.${recovers ? "released" : "release_failed"}`);
-    assert.equal(boxes.scratchBox.pending === null, recovers);
+    await assert.rejects(boxes.provisionScratch(), recovers ? /initialization failed/ : /cleanup is still pending/);
   });
 }

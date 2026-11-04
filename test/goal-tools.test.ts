@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createAgentTools, type ToolContextRef } from "../src/harness/agent-tools.ts";
-import { createGrindMeter } from "../src/harness/grind.ts";
-import { harnessToolContext } from "../src/harness/harness-shared.ts";
+import { createAgentTools, pauseStampAfterToolCall, type ToolContextRef } from "../src/agent/agent-tools.ts";
+import { createGrindMeter } from "../src/agent/goal.ts";
+import { turnToolContext } from "../src/agent/turn-support.ts";
+import { emptyEndingNote } from "../src/agent/agent-run.ts";
 import {
   GovernorUndecided,
   supersedeGoal,
@@ -11,8 +12,9 @@ import {
   goalFloorUnmet,
   openGoal,
   type GoalRecord,
-} from "../src/harness/goal.ts";
+} from "../src/agent/goal.ts";
 import type { ScopeId } from "../src/types.ts";
+import type { NewItem } from "../src/sessions/items.ts";
 
 function toolbox(screenToolResult?: ToolContextRef["screenToolResult"]) {
   const ref: ToolContextRef = {
@@ -328,9 +330,10 @@ test("resume only applies to a paused goal", async () => {
 
 test("goal mutations save the session goal before returning, without writing goal log entries", async () => {
   const { ref, saved, create, update } = toolbox();
-  const entries: Array<{ type: string; payload: unknown }> = [];
-  ref.emit = async (entry) => {
-    entries.push(structuredClone(entry));
+  const items: NewItem[] = [];
+  ref.emit = async (item) => {
+    items.push(structuredClone(item));
+    return undefined;
   };
   await create.execute("c1", { objective: "keep working", floor: { minMs: 1000 } });
   ref.goal!.activeMs = 1000;
@@ -340,7 +343,7 @@ test("goal mutations save the session goal before returning, without writing goa
   await update.execute("u3", { status: "complete", note: "verified" });
   assert.equal(saved()?.status, "complete");
   assert.equal(openGoal(saved()), null);
-  assert.ok(entries.every((entry) => entry.type !== "system"));
+  assert.ok(items.every((item) => item.kind === "ToolCall" || item.kind === "ToolResult"));
 });
 
 test("agent cannot pause a goal or bypass its work floor", async () => {
@@ -525,7 +528,7 @@ test("a turn resumed mid-way cannot cancel: it is not answering a fresh message 
   const resumed = nextTurn(first.ref.goal!);
   Object.assign(
     resumed.ref,
-    harnessToolContext({ continueTurn: true, history: [], tools: { humanTurn: true } } as never),
+    turnToolContext({ continueTurn: true, history: [], tools: { humanTurn: true } } as never),
     { goal: resumed.ref.goal },
   );
   const result = await resumed.update.execute("u1", { status: "cancel", note: "user: cancel" });
@@ -608,8 +611,8 @@ test("swarm messages ride on the next tool result and can replace the goal", asy
   const { ref, create, get } = toolbox();
   await create.execute("c1", { objective: "lane A", floor: { minTurns: 5 } });
   const saved: string[] = [];
-  ref.emit = async (entry) => {
-    if (entry.type === "tool_result") saved.push(JSON.stringify(entry.payload));
+  ref.emit = async (item) => {
+    if (item.kind === "ToolResult") saved.push(JSON.stringify(item));
     return undefined;
   };
   let pending = [{ id: "m2", text: "Swarm agent message m2: take lane B" }];
@@ -713,4 +716,51 @@ test("wait ends and says so when the swarm inbox cannot be read", async (t) => {
   }
   assert.match(textOf((await waiting) as never), /could not be read \(swarm store unavailable\)/);
   assert.equal(ref.goal?.status, "active");
+});
+
+test("wait ends within one poll once the swarm pauses the worker, and the goal stays open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { ref, create, update } = toolbox();
+  await create.execute("c1", { objective: "merge lanes" });
+  let paused = false;
+  ref.goalInbox = { receive: async () => [], acknowledge: async () => {}, held: async () => paused };
+  let settled = false;
+  const waiting = update.execute("u1", { status: "wait", note: "worker 7" }).finally(() => {
+    settled = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  paused = true;
+  for (let i = 0; i < 3 && !settled; i++) {
+    t.mock.timers.tick(5_000);
+    for (let j = 0; j < 5; j++) await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(settled, true, "the wait returned instead of running out its thirty minutes");
+  assert.match(textOf((await waiting) as never), /The swarm paused or stopped you, so the wait ended/);
+  assert.equal(ref.goal?.status, "active");
+});
+
+test("a swarm-paused worker's next tool result ends its reply", async () => {
+  const { ref, create, get } = toolbox();
+  await create.execute("c1", { objective: "lane A" });
+  let received = 0;
+  ref.goalInbox = { receive: async () => (received++, []), acknowledge: async () => {}, held: async () => true };
+  await get.execute("g1", {});
+  assert.deepEqual(await pauseStampAfterToolCall(ref)({}), { terminate: true });
+  assert.equal(received, 0, "a held worker's queued messages stay queued for when it resumes");
+  const endedEmpty = { getLastAssistantText: () => "", messages: [{ role: "assistant", stopReason: "stop" }] };
+  assert.equal(
+    emptyEndingNote({
+      wallClock: "ok",
+      userAborted: false,
+      cancelled: false,
+      surfaceTools: false,
+      pollFire: false,
+      ref: { ...ref, modelCalls: 3 },
+      session: endedEmpty as unknown as Parameters<typeof emptyEndingNote>[0]["session"],
+      turnWallClockMs: 0,
+      elapsedMs: 0,
+    }),
+    null,
+    "the empty reply a held worker ends on is not re-prompted",
+  );
 });

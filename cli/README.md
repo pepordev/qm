@@ -40,6 +40,28 @@ legacy source-built first-party candidates without that record require an explic
 architecture matching the image, or regeneration with the current CLI. Candidate
 deployment and migration reject platform mismatches before accessing AWS.
 
+## Render
+
+```bash
+npm exec qm -- init . --org acme --target render \
+  --repo https://github.com/acme/qm --branch main
+npm install
+npm exec qm -- setup
+npm exec qm -- check
+npm exec qm -- plan
+npm exec qm -- up
+npm exec qm -- check --live
+```
+
+Render initialization requires `--repo` and `--branch` for a source checkout that
+contains Render support. Set `render.workspaceId` and the email access gate before setup. Render builds
+every service from Git and creates one project for the QM services, Postgres,
+and bundled MinIO; no AWS account or external object store is needed. Normal
+`qm up` runs keep the selected MinIO source commit. Use
+`qm up --upgrade-minio` to upgrade MinIO to the selected source commit.
+The [Render runbook](templates/deployment/references/render.md) covers updates,
+rollback, custom domains, archive and restore, and permanent cleanup.
+
 ## Deployment directory
 
 ```text
@@ -88,8 +110,9 @@ point (`aws rds restore-db-instance-to-point-in-time`);
 On AWS, `up` waits for every rolling service to reach `COMPLETED` with a single
 deployment, polling until `QM_AWS_ROLLOUT_DEADLINE_MS` (default 20 minutes); a
 timeout rolls the changed services back. ECS stops the old tasks once they exit
-or their `stopTimeout` elapses (core drains for `SHUTDOWN_DRAIN_MS`, 10 s by
-default), and a turn cut off there resumes on the new tasks. Core images older
+or their `stopTimeout` elapses (core drains for `SHUTDOWN_DRAIN_MS`, 30 s by
+default, and its `stopTimeout` defaults to that drain plus 30 s so core can hand
+turns back before ECS kills it), and a turn cut off there resumes on the new tasks. Core images older
 than this release protect their task while a turn runs, so the first `qm up`
 that replaces them cannot finish before their longest in-flight turn ends
 (protection expires after 60 minutes at most); run that one deploy with a
@@ -185,7 +208,7 @@ through `secretEnv.core.SECURITY_SCREEN_PROXY_TOKEN`.
 ## Commands
 
 ```text
-init [dir] [--org id] [--target docker|fly|aws]
+init [dir] [--org id] [--target docker|fly|aws|render] [--model-provider anthropic|openai|openrouter] [--repo url --branch name]
 check [--json] [--live]
 doctor
 infra render|build-image|delete-image|delete-task-definitions
