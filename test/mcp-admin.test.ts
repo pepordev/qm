@@ -240,3 +240,79 @@ test("MCP admin accepts per-user OAuth servers, discovers endpoints from metadat
   );
   assert.deepEqual((await store.get("manual"))!.oauthScopes, ["a", "b"]);
 });
+
+test("MCP admin registers QM dynamically, reuses the client, re-registers for a new issuer, and drops per-user scope when leaving sign-in", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-admin-dcr-"));
+  const built = buildApp(testConfig({ dataDir: dir }));
+  const store = createMcpServerStore(createMemoryMap<McpServer>());
+  const registrations: Array<Record<string, unknown>> = [];
+  const server = createInsecureTestServer(built.app, {
+    admin: built.admin,
+    auditLog: built.auditLog,
+    mcpServers: store,
+    publicUrl: "https://qm.example/",
+    mcpOAuthFetch: (url, init) =>
+      new URL(url).hostname === "127.0.0.1" ? fetch(url, init) : Promise.resolve(new Response(null, { status: 404 })),
+  });
+  const issuer = createServer((req, res) => {
+    const base = `http://127.0.0.1:${(issuer.address() as AddressInfo).port}`;
+    if (req.method === "POST" && req.url === "/register") {
+      let raw = "";
+      req.on("data", (c: Buffer) => (raw += c.toString()));
+      req.on("end", () => {
+        registrations.push(JSON.parse(raw) as Record<string, unknown>);
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ client_id: `dyn-${registrations.length}` }));
+      });
+      return;
+    }
+    if (!req.url?.startsWith("/.well-known/oauth-authorization-server")) return void res.writeHead(404).end();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
+      }),
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  issuer.listen(0, "127.0.0.1");
+  await Promise.all([once(server, "listening"), once(issuer, "listening")]);
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => issuer.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/admin/mcp-servers`;
+  const put = (id: string, body: object) =>
+    fetch(`${base}/${id}`, {
+      method: "PUT",
+      headers: ADMIN,
+      body: JSON.stringify({ url: "https://tools.example.com/mcp", auth: "oauth-user", ...body }),
+    });
+  const issuerUrl = `http://127.0.0.1:${(issuer.address() as AddressInfo).port}`;
+  assert.equal((await put("orders", { clientId: "c", oauthIssuer: issuerUrl })).status, 200);
+  assert.equal((await store.get("orders"))!.clientId, "c");
+  assert.equal(registrations.length, 0, "a supplied clientId never registers dynamically");
+
+  const dynamic = await put("atl", { oauthIssuer: issuerUrl });
+  assert.equal(dynamic.status, 200);
+  assert.equal((await store.get("atl"))!.clientId, "dyn-1");
+  assert.deepEqual(registrations[0]!.redirect_uris, ["https://qm.example/v1/connectors/oauth/atl/callback"]);
+  assert.equal(registrations[0]!.token_endpoint_auth_method, "none");
+  assert.equal((await put("atl", { oauthIssuer: issuerUrl, name: "Renamed" })).status, 200);
+  assert.equal(registrations.length, 1, "saving again reuses the registered client");
+  assert.equal((await store.get("atl"))!.clientId, "dyn-1");
+
+  const movedIssuer = await put("atl", { oauthIssuer: `${issuerUrl}/tenant`, clientId: "dyn-1" });
+  assert.equal(movedIssuer.status, 200);
+  assert.equal(registrations.length, 2, "a new issuer never reuses the old client");
+  assert.equal((await store.get("atl"))!.clientId, "dyn-2");
+
+  const shared = await put("atl", { auth: "bearer", bearerToken: "shared-token", validate: false });
+  assert.equal(shared.status, 200);
+  const sharedRecord = (await store.get("atl"))!;
+  assert.equal(sharedRecord.credentialScope, "shared", "leaving per-user sign-in drops the per-user scope");
+  assert.equal(sharedRecord.credentialHost, undefined);
+});

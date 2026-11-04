@@ -509,6 +509,7 @@ export interface PublicOAuthClient {
   tokenUrl: string;
   scopes: string[];
   clientId: string;
+  clientSecret?: string;
   resource?: string;
   label: string;
 }
@@ -552,7 +553,9 @@ export function oauthProvider(name: string): OAuthProviderConfig | undefined {
 export function withPublicOAuthClients(resolve: OAuthClientResolver): OAuthClientResolver {
   return async (provider, ctx) => {
     const c = publicClients.get(provider);
-    return c ? { id: c.clientId, secret: "", clientRef: `public:${provider}` } : resolve(provider, ctx);
+    return c
+      ? { id: c.clientId, secret: c.clientSecret ?? "", clientRef: `public:${provider}` }
+      : resolve(provider, ctx);
   };
 }
 

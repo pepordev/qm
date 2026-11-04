@@ -56,3 +56,11 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- printf "%s%s%s:%s" .root.Values.image.repository (.root.Values.image.separator | default "/") .service.image $tag -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "qm.sandboxNamespace" -}}
+{{- .Values.kubernetesSandbox.namespace | default (printf "%s-sandboxes" (include "qm.fullname" .)) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "qm.sandboxManager" -}}
+{{- printf "%s-sandbox-manager" (include "qm.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

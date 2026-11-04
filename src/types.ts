@@ -37,6 +37,10 @@ export function scopeActor(scope: ScopeId): string {
   return `system:${scope}`;
 }
 
+export function ambientActor(orgId: string): string {
+  return `system:ambient:${orgId}`;
+}
+
 export function actsAsScope(principalId: string, scope: ScopeId): boolean {
   return principalId === scopeActor(scope);
 }
@@ -68,6 +72,7 @@ export interface Conversation {
   threadRef: string;
   channelRef?: string;
   channelName?: string;
+  projectRef?: string;
   audience: Principal[];
   isPrivate?: boolean;
   isMpim?: boolean;

@@ -121,7 +121,7 @@ import type {
   SurfaceContextRequest,
   Webhook,
 } from "./types.ts";
-import { personalScope, scopeId } from "./types.ts";
+import { parseScopeId, personalScope, scopeId } from "./types.ts";
 import { createAuditLog, type AuditLog } from "./audit/audit-log.ts";
 import { createPostgresAuditLog } from "./admin/postgres-audit-log.ts";
 import { createPostgresAppPageViewLog, type AppPageViewLog } from "./deploy/page-views.ts";
@@ -197,6 +197,8 @@ import { createConfiguredMemoryService } from "./memory/provider-factory.ts";
 import { createPostgresMemoryService } from "./memory/postgres-memory-service.ts";
 import { createMcpServerStore, type McpServer, type McpServerStore } from "./mcp/mcp-server-store.ts";
 import { createMcpToolService, type McpToolService } from "./mcp/mcp-tool-service.ts";
+import { seedMcpDefaultServers, type SeededMcpDefault } from "./mcp/mcp-defaults.ts";
+import { mcpOAuthRedirectUri } from "./mcp/mcp-oauth-setup.ts";
 import {
   createLocalBlobTransferStore,
   createS3BlobTransferStore,
@@ -213,13 +215,11 @@ import { createAwsSandbox, type StoredMicrovm } from "./sandbox/aws-sandbox.ts";
 import { createLocalSandbox } from "./sandbox/local-sandbox.ts";
 import { createSpritesSandbox } from "./sandbox/sprites-sandbox.ts";
 import { createSmolmachinesSandbox, type StoredSmolmachinesSandbox } from "./sandbox/smolmachines-sandbox.ts";
+import { createKubernetesSandbox, type StoredKubernetesSandbox } from "./sandbox/kubernetes-sandbox.ts";
+import type { V1Toleration } from "@kubernetes/client-node";
 import { createAgent37Sandbox } from "./sandbox/agent37-sandbox.ts";
-import {
-  createConfigEpochResolver,
-  createSuperserveSandbox,
-  type StoredConfigEpoch,
-  type StoredSuperserveSandbox,
-} from "./sandbox/superserve-sandbox.ts";
+import { createSuperserveSandbox, type StoredSuperserveSandbox } from "./sandbox/superserve-sandbox.ts";
+import { createConfigEpochResolver, type StoredConfigEpoch } from "./sandbox/config-epoch.ts";
 import { createSdkSuperserveClient } from "./sandbox/superserve-client.ts";
 import { createE2bSandbox, E2B_TEMPLATE_TOOLS, type StoredE2bSandbox } from "./sandbox/e2b-sandbox.ts";
 import { createSdkE2bClient, type E2bClient } from "./sandbox/e2b-client.ts";
@@ -1014,6 +1014,28 @@ export function buildApp(
       ...(config.apiBaseUrl ? { apiBaseUrl: config.apiBaseUrl } : {}),
       onError: sandboxOnError,
     });
+  const kubernetesActivity = artifactMap<StoredKubernetesSandbox>("kubernetes_sandbox_activity");
+  const buildKubernetes = (): Sandbox => {
+    const { image, tolerations, apiUrl, ...kube } = config.kubernetesSandbox;
+    if (!image) throw new Error("SANDBOX_BACKEND=kubernetes requires KUBERNETES_SANDBOX_IMAGE");
+    return createKubernetesSandbox(workspace, {
+      ...kube,
+      image,
+      ...(tolerations ? { tolerations: tolerations as V1Toleration[] } : {}),
+      store: kubernetesActivity,
+      ...(pgArtifactMap ? { epochStore: artifactMap<StoredConfigEpoch>("kubernetes_config_epochs") } : {}),
+      advisoryLock,
+      blobTransfer,
+      extraTools: deploymentLayer.advertisedTools,
+      credentialPaths: deploymentLayer.credentialPaths,
+      layerToolFiles: () => deploymentLayer.installFiles,
+      ...(config.signingSecret ? { signingSecret: config.signingSecret } : {}),
+      ...(config.capabilitySecret ? { capabilitySecret: config.capabilitySecret } : {}),
+      ...(config.apiBaseUrl ? { apiBaseUrl: config.apiBaseUrl, publicApiUrl: config.apiBaseUrl } : {}),
+      ...(apiUrl ? { sandboxApiUrl: apiUrl } : {}),
+      onError: sandboxOnError,
+    });
+  };
   const superserveBodies = artifactMap<StoredSuperserveSandbox>("superserve_sandbox_bodies");
   const superserveEpochs = artifactMap<StoredConfigEpoch>("superserve_config_epochs");
   const buildSuperserve = (): Sandbox => {
@@ -1098,6 +1120,7 @@ export function buildApp(
     local: buildLocal,
     sprites: buildSprites,
     smolmachines: buildSmolmachines,
+    kubernetes: buildKubernetes,
     e2b: buildE2b,
     modal: buildModal,
     aws: buildAws,
@@ -1968,8 +1991,8 @@ export function buildApp(
   const prepareSessionRequest = async (request: Parameters<RunStore["enqueue"]>[0]["request"]) => {
     const scope = resolution.scopeFor(request.conversation, request.actor);
     if (!(await canWriteScope(request.actor.id, scope))) throw new Error("session actor no longer has scope access");
-    const ref = request.conversation.channelRef;
-    if (request.conversation.kind !== "group" || !ref || !projects.recognizes(ref)) return request;
+    const { kind, ref } = parseScopeId(scope);
+    if (kind !== "group" || !projects.recognizes(ref)) return request;
     const version = await projects.version(ref);
     const audience = await currentScopeMembers(scope);
     if (
@@ -1986,7 +2009,9 @@ export function buildApp(
       ...request,
       scopeVersion: version,
       sessionParticipantIds: audience.map((p) => p.id),
-      conversation: { ...request.conversation, audience, publishMembers: audience },
+      ...(request.conversation.kind === "group"
+        ? { conversation: { ...request.conversation, audience, publishMembers: audience } }
+        : {}),
     };
   };
   const sessionMailbox = createSessionMailbox(artifactMap<SessionMessage>("session_mailbox", ["recipientId"]));
@@ -2804,6 +2829,24 @@ export function buildApp(
         { immediate: true },
       )
     : null;
+  const mcpDefaultServers = config.mcpDefaultServers ?? [];
+  const mcpSeededDefaults = artifactMap<SeededMcpDefault>("mcp_default_servers_seeded");
+  const MCP_DEFAULTS_INTERVAL_MS = 10 * 60_000;
+  const mcpDefaultsSweeper = mcpDefaultServers.length
+    ? createSweeper(
+        () =>
+          leaderLease.hold("mcp:default-servers", async () => {
+            const { seeded, failed } = await seedMcpDefaultServers(mcpServers, mcpDefaultServers, {
+              seeded: mcpSeededDefaults,
+              redirectUri: (id) => (config.publicUrl ? mcpOAuthRedirectUri(config.publicUrl, id) : undefined),
+            });
+            for (const id of seeded) console.log(`[mcp] registered default server ${id}`);
+            for (const f of failed) console.error(`[mcp] default server ${f.id} not registered: ${f.error}`);
+          }),
+        MCP_DEFAULTS_INTERVAL_MS,
+        { immediate: true, label: "mcp-default-servers" },
+      )
+    : null;
   let backgroundRunning = false;
   let backgroundStopping: Promise<void> | null = null;
   let backgroundClaimsStopping: Promise<void> = Promise.resolve();
@@ -2846,6 +2889,7 @@ export function buildApp(
       idleSweeper?.start();
       deployMaintenanceSweeper.start();
       deepIdleSweeper?.start();
+      mcpDefaultsSweeper?.start();
       wakeSweep.start();
       swarms?.start();
       orphanedSignalSweeper.start();
@@ -2875,6 +2919,7 @@ export function buildApp(
       idleSweeper?.stop(),
       deployMaintenanceSweeper.stop(),
       deepIdleSweeper?.stop(),
+      mcpDefaultsSweeper?.stop(),
       blobSweeper.stop(),
       composioReturnSweeper.stop(),
       fileUploads?.stop(),
@@ -3123,7 +3168,7 @@ export function serverDeps(
     admin: built.admin,
     ...(config.emailAuthPrincipals ? { emailAuthPrincipals: config.emailAuthPrincipals } : {}),
     ...(config.emailAuthDomain ? { emailAuthDomain: config.emailAuthDomain } : {}),
-    ...(config.slack ? { slackAllowFrom: config.slack.allowFrom ?? [] } : {}),
+    slackAllowFrom: config.slack?.allowFrom ?? config.slackAllowFrom ?? [],
     ...(config.resendApiKey && config.emailFrom
       ? { inviteMailer: resendMailer(config.resendApiKey, config.emailFrom) }
       : {}),
@@ -3182,6 +3227,7 @@ export function serverDeps(
     ...(built.ambientJudgments ? { ambientJudgments: built.ambientJudgments } : {}),
     ...(built.ackEmojiPicks ? { ackEmojiPicks: built.ackEmojiPicks } : {}),
     channelPolicy: built.channelPolicy,
+    projects: built.projects,
     ...(built.suggestedActivities ? { suggestedActivities: built.suggestedActivities } : {}),
     uiState: built.uiState,
     ...(built.keychain

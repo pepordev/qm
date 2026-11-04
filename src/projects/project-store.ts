@@ -40,6 +40,7 @@ export interface ProjectStore {
   addMember(id: string, actorId: string, memberId: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
   removeMember(id: string, actorId: string, memberId: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
   rename(id: string, ownerId: string, name: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
+  remove(id: string, ownerId: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
   setSlackChannel(
     id: string,
     actorId: string,
@@ -53,6 +54,7 @@ export interface ProjectStore {
     effect?: ProjectMutationEffect,
   ): Promise<ProjectMutation>;
   listLinked(): Promise<Project[]>;
+  linkedTo(channelId: string): Promise<Project | undefined>;
   slackChannel(groupRef: string): Promise<ProjectSlackChannel | undefined>;
   recognizes(groupRef: string): boolean;
   membership(groupRef: string, principalId: string): Promise<boolean | undefined>;
@@ -116,6 +118,12 @@ export function createProjectStore(
     if (!id) return undefined;
     const project = await backing.get(id);
     return project?.orgId === configOrgId() ? project : undefined;
+  }
+
+  async function linkedProjects(): Promise<Project[]> {
+    return (await backing.all()).filter(
+      (project) => project.orgId === configOrgId() && project.slackChannel && isActiveMember(project.ownerId),
+    );
   }
 
   function effectiveMemberIds(project: Project): string[] {
@@ -227,6 +235,17 @@ export function createProjectStore(
         return result;
       });
     },
+    async remove(id, ownerId, effect) {
+      return withLock(id, async () => {
+        const project = await backing.get(id);
+        if (!project || project.orgId !== configOrgId()) return { status: "not_found" };
+        if (project.ownerId !== ownerId || !isActiveMember(ownerId)) return { status: "forbidden" };
+        await backing.delete(id);
+        const result = { status: "ok" as const, project: visible(project), changed: true };
+        await effect?.(result);
+        return result;
+      });
+    },
     async setSlackChannel(id, actorId, link, effect) {
       return withLock(id, async () => {
         if (!backing.update) throw new Error("project store requires DurableMap.update");
@@ -299,9 +318,13 @@ export function createProjectStore(
       });
     },
     async listLinked() {
-      return (await backing.all())
-        .filter((project) => project.orgId === configOrgId() && project.slackChannel && isActiveMember(project.ownerId))
-        .map(visible);
+      return (await linkedProjects()).map(visible);
+    },
+    async linkedTo(channelId) {
+      const project = (await linkedProjects())
+        .filter((candidate) => candidate.slackChannel?.channelId === channelId)
+        .sort((a, b) => a.slackChannel!.linkedAt - b.slackChannel!.linkedAt || a.id.localeCompare(b.id))[0];
+      return project ? visible(project) : undefined;
     },
     async slackChannel(groupRef) {
       const project = await projectForGroup(groupRef);

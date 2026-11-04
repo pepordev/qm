@@ -8,7 +8,7 @@ import { CONNECTOR_LABELS } from "./connector-link";
 import { appState, replacePanePreservingFocus } from "./shell";
 import { scopedSession, scopedViewTopbar } from "./session-scope";
 import { focusDialogCancel, restoreDialogFocus, trapDialogFocus } from "./dialog-focus";
-import { isActiveGrant, isExpiredCredential, KeychainOperations } from "./keychain-state";
+import { connectorConnectionState, isActiveGrant, isExpiredCredential, KeychainOperations } from "./keychain-state";
 import { listPageTpl } from "./list-page";
 
 interface ConnectorProvider {
@@ -384,11 +384,14 @@ function drawConnectors(): void {
       credentials.map((credential) => [credential.credentialId, { id: credential.credentialId, kind: "connector" }]),
     );
     const grants = keychainGrants.filter((grant) => isActiveGrant(grant, credentialsById.get(grant.credentialId)));
-    let connectionState: TemplateResult | string = html`<span class="kc-state neutral">Not connected</span>`;
-    if (needsReconnect) connectionState = html`<span class="kc-state warning">Reconnect needed</span>`;
-    else if (connected) connectionState = "";
+    const state = connectorConnectionState(p);
+    const connectionState = {
+      connected: html`<span class="kc-state success">Connected</span>`,
+      reconnect: html`<span class="kc-state warning">Reconnect needed</span>`,
+      disconnected: html`<span class="kc-state neutral">Not connected</span>`,
+    }[state];
     return html`
-      <article class="kc-resource kc-account">
+      <article class=${state === "connected" ? "kc-resource kc-account is-connected" : "kc-resource kc-account"}>
         <div class="kc-resource-main">
           ${connectorLogo(id)}
           <div class="kc-resource-copy">
@@ -399,7 +402,7 @@ function drawConnectors(): void {
             ${meta.hosts ? html`<div class="kc-resource-meta">${meta.hosts}</div>` : ""}
           </div>
           <div class="kc-resource-actions">
-            ${available ? html`<button class="btn" type="button" @click=${() => void startConnector(id)}>${connected || needsReconnect ? "Reconnect" : "Connect account"}</button>` : ""}
+            ${available && state !== "connected" ? html`<button class="btn" type="button" @click=${() => void startConnector(id)}>${state === "reconnect" ? "Reconnect" : "Connect account"}</button>` : ""}
             ${connected || needsReconnect ? html`<button class="kc-text-action danger" type="button" data-confirm-key=${`disconnect:${id}`} ?disabled=${keychainOperations.mutationInFlight} @click=${() => void revokeConnector(id)}>Disconnect</button>` : ""}
           </div>
         </div>

@@ -342,6 +342,7 @@ const READS = [
   "custom-providers",
   "mcp-servers",
   "principal-links",
+  "mcp-servers",
 ];
 
 export async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {

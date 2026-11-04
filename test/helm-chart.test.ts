@@ -258,3 +258,146 @@ test("Helm does not shadow an external OIDC allowlist with a derived value", opt
   const externalOnly = container(render({ envFrom }), "portal").env;
   assert.ok(!externalOnly.some((entry) => entry.name.startsWith("OIDC_ALLOWED_")));
 });
+
+type SandboxObject = {
+  kind: string;
+  metadata: {
+    name: string;
+    namespace?: string;
+    labels?: Record<string, string>;
+    annotations?: Record<string, string>;
+  };
+  rules?: { resources: string[]; verbs: string[] }[];
+  subjects?: { kind: string; name: string; namespace: string }[];
+  spec?: {
+    hard?: Record<string, string>;
+    matchConditions?: { expression: string }[];
+    validations?: { expression: string }[];
+    validationActions?: string[];
+    policyTypes?: string[];
+    ingress?: unknown[];
+    egress?: { to: { ipBlock?: { cidr: string; except?: string[] } }[] }[];
+  };
+};
+
+const sandboxValues = {
+  kubernetesSandbox: {
+    enabled: true,
+    image: "registry.example/qm-sandbox@sha256:abc",
+    storage: { storageClassName: "az-disk-retain", size: "25Gi" },
+    runtimeClassName: "kata-vm-isolation",
+    nodeSelector: { agentpool: "sandbox" },
+    imagePullSecrets: ["regcred"],
+  },
+};
+
+test("Helm wires the Kubernetes sandbox backend with its storage class and claim size", options, () => {
+  const resources = render(sandboxValues);
+  const coreEnv = env(resources, "core");
+  assert.equal(coreEnv.SANDBOX_BACKEND, "kubernetes");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_IMAGE, "registry.example/qm-sandbox@sha256:abc");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_NAMESPACE, "test-qm-sandboxes");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_STORAGE_CLASS, "az-disk-retain");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_STORAGE_SIZE, "25Gi");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_RUNTIME_CLASS, "kata-vm-isolation");
+  assert.deepEqual(JSON.parse(coreEnv.KUBERNETES_SANDBOX_NODE_SELECTOR!), { agentpool: "sandbox" });
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_IMAGE_PULL_SECRETS, "regcred");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_API_URL, "http://test-qm-core.default.svc.cluster.local:8080");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_USER_NAMESPACE, "true");
+  assert.equal(coreEnv.KUBERNETES_SANDBOX_IDLE_STOP_SEC, "900");
+  assert.equal(coreEnv.PUBLIC_API_URL, undefined, "the public URL is not overridden for other features");
+  const core = deployment(resources) as unknown as { spec: { template: { spec: { serviceAccountName: string } } } };
+  assert.equal(core.spec.template.spec.serviceAccountName, "test-qm-sandbox-manager");
+  assert.equal(env(resources, "portal").SANDBOX_BACKEND, undefined, "only core manages sandboxes");
+
+  const defaults = env(
+    render({ kubernetesSandbox: { ...sandboxValues.kubernetesSandbox, storage: { size: "10Gi" } } }),
+    "core",
+  );
+  assert.equal(defaults.KUBERNETES_SANDBOX_STORAGE_CLASS, undefined, "empty class uses the cluster default");
+});
+
+test("Helm scopes sandbox RBAC to the sandbox namespace and isolates sandbox networking", options, () => {
+  const objects = render(sandboxValues) as unknown as SandboxObject[];
+  const ns = objects.find((o) => o.kind === "Namespace");
+  assert.equal(ns?.metadata.name, "test-qm-sandboxes");
+  assert.equal(ns?.metadata.labels?.["pod-security.kubernetes.io/enforce"], "baseline");
+
+  const role = objects.find((o) => o.kind === "Role");
+  assert.equal(role?.metadata.namespace, "test-qm-sandboxes");
+  const granted = role!.rules!.flatMap((r) => r.resources);
+  assert.deepEqual(granted.toSorted(), ["persistentvolumeclaims", "pods", "pods/exec"]);
+  assert.ok(!granted.includes("secrets"));
+  const verbs = Object.fromEntries(role!.rules!.flatMap((r) => r.resources.map((res) => [res, r.verbs])));
+  assert.ok(!verbs.pods!.includes("watch") && !verbs.pods!.includes("update") && !verbs.pods!.includes("patch"));
+  assert.ok(!verbs.persistentvolumeclaims!.includes("list"));
+  const binding = objects.find((o) => o.kind === "RoleBinding");
+  assert.deepEqual(binding?.subjects, [
+    { kind: "ServiceAccount", name: "test-qm-sandbox-manager", namespace: "default" },
+  ]);
+
+  const policy = objects.find((o) => o.kind === "NetworkPolicy");
+  assert.deepEqual(policy?.spec?.policyTypes, ["Ingress", "Egress"]);
+  assert.deepEqual(policy?.spec?.ingress, [], "no inbound traffic to sandboxes");
+  const internet = policy!.spec!.egress!.flatMap((e) => e.to).find((t) => t.ipBlock)?.ipBlock;
+  assert.equal(internet?.cidr, "0.0.0.0/0");
+  assert.ok(internet?.except?.includes("169.254.0.0/16"), "metadata endpoints are blocked");
+  assert.ok(internet?.except?.includes("10.0.0.0/8"));
+  assert.ok(internet?.except?.includes("100.64.0.0/10"));
+
+  const vap = objects.find((o) => o.kind === "ValidatingAdmissionPolicy");
+  assert.match(vap!.spec!.matchConditions![0]!.expression, /system:serviceaccount:default:test-qm-sandbox-manager/);
+  const rules = vap!.spec!.validations!.map((v) => v.expression).join("\n");
+  for (const needle of [
+    "hostNetwork",
+    "automountServiceAccountToken",
+    "emptyDir",
+    "privileged",
+    '"ALL"',
+    "hostUsers",
+  ]) {
+    assert.ok(rules.includes(needle), `admission policy checks ${needle}`);
+  }
+  assert.ok(rules.includes('"registry.example/qm-sandbox@"'), "image pinned to the configured repository");
+  assert.ok(rules.includes('"kata-vm-isolation"'));
+  const vapBinding = objects.find((o) => o.kind === "ValidatingAdmissionPolicyBinding");
+  assert.deepEqual(vapBinding?.spec?.validationActions, ["Deny"]);
+  const quota = objects.find((o) => o.kind === "ResourceQuota");
+  assert.equal(quota?.metadata.namespace, "test-qm-sandboxes");
+  assert.equal(quota?.spec?.hard?.pods, "50");
+
+  const userCidrs = render({
+    kubernetesSandbox: { ...sandboxValues.kubernetesSandbox, networkPolicy: { egressExceptCIDRs: [] } },
+  }) as unknown as SandboxObject[];
+  const narrowed = userCidrs
+    .find((o) => o.kind === "NetworkPolicy")!
+    .spec!.egress!.flatMap((e) => e.to)
+    .find((t) => t.ipBlock)?.ipBlock;
+  assert.deepEqual(narrowed?.except, ["169.254.0.0/16", "100.64.0.0/10"], "metadata ranges are always excluded");
+
+  const open = render({ kubernetesSandbox: { ...sandboxValues.kubernetesSandbox, networkPolicy: { enabled: false } } });
+  assert.equal(
+    open.some((o) => o.kind === "NetworkPolicy"),
+    false,
+  );
+});
+
+test("Helm rejects incomplete or conflicting Kubernetes sandbox settings", options, () => {
+  const ks = sandboxValues.kubernetesSandbox;
+  assert.throws(() => render({ kubernetesSandbox: { ...ks, image: "" } }), /kubernetesSandbox.image is required/);
+  assert.throws(() => render({ kubernetesSandbox: { ...ks, namespace: "default" } }), /must differ from the release/);
+  assert.throws(() => render({ kubernetesSandbox: { ...ks, storage: { size: "big" } } }), /Kubernetes quantity/);
+  assert.throws(() => render({ kubernetesSandbox: { ...ks, namespace: "kube-system" } }), /kube-\* system namespace/);
+  assert.throws(
+    () => render({ kubernetesSandbox: { ...ks, podSecurityEnforce: "privileged" } }),
+    /baseline or restricted/,
+  );
+  assert.throws(() => render({ kubernetesSandbox: { ...ks, createNamespace: false } }), /allowExistingNamespace/);
+  assert.doesNotThrow(() =>
+    render({ kubernetesSandbox: { ...ks, createNamespace: false, allowExistingNamespace: true } }),
+  );
+  assert.throws(
+    () => render({ kubernetesSandbox: ks, services: { core: { env: { SANDBOX_BACKEND: "local" } } } }),
+    /configure SANDBOX_BACKEND through kubernetesSandbox/,
+  );
+});

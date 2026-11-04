@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buildSync } from "esbuild";
 import { JSDOM } from "jsdom";
-import { configure, ConnectorsState, SlackInstallationState } from "../ui/integrations-state.ts";
+import { configure, ConnectorsState, McpServersState, SlackInstallationState } from "../ui/integrations-state.ts";
 const bundle = buildSync({
   entryPoints: [new URL("../ui/integrations.ts", import.meta.url).pathname],
   bundle: true,
@@ -186,4 +186,164 @@ test("Slack connection validates token drafts before submitting", async () => {
   await s.save();
   assert.equal(called, false);
   assert.equal(s.message, "Both Slack tokens are required.");
+});
+
+const gitlabServer = {
+  id: "gitlab",
+  name: "GitLab",
+  url: "https://gitlab.com/api/v4/mcp",
+  auth: "oauth-user" as const,
+  credentialScope: "per-user" as const,
+  credentialHost: "gitlab.com",
+  clientId: "dyn-1",
+  oauthScopes: ["mcp"],
+  readOnly: false,
+  enabled: true,
+  updatedAt: 1_700_000_000_000,
+  updatedBy: "internal:admin",
+};
+
+function mcpApi(responses: { list?: any; put?: any; status?: number } = {}) {
+  const calls: Array<{ method: string; path: string; body?: any }> = [];
+  configure({
+    orgScope: () => "org:test",
+    connectorName: (x) => x,
+    fmtTime: (x) => x,
+    api: async (method, path, body) => {
+      calls.push({ method, path, ...(body === undefined ? {} : { body }) });
+      if (method === "GET")
+        return responses.status
+          ? { ok: false, status: responses.status, data: {} }
+          : { ok: true, data: responses.list ?? { servers: [], tools: [] } };
+      return responses.put ?? { ok: true, data: {} };
+    },
+  });
+  return calls;
+}
+
+test("MCP servers card lists servers with their sign-in mode, tool state and read-only risk", async () => {
+  const dom = setup();
+  try {
+    dom.window.eval(
+      `ui.configure({api:async()=>({ok:true,data:{servers:[${JSON.stringify(gitlabServer)},{id:"docs",name:"Docs",url:"https://docs.example/mcp",auth:"none",readOnly:true,enabled:false}],tools:[{name:"gitlab_sign_in",serverId:"gitlab"},{name:"docs_search",serverId:"docs"}]}}),orgScope:()=>"org:test",connectorName:id=>id,fmtTime:x=>x});`,
+    );
+    await dom.window.eval("ui.mcpServers.load()");
+    const doc = dom.window.document;
+    const gitlab = doc.querySelector('[data-mcp-server="gitlab"]')!.textContent!;
+    assert.match(gitlab, /Per-user sign-in/);
+    assert.match(gitlab, /Tools load after the first person signs in/);
+    assert.doesNotMatch(gitlab, /Read-only turns/);
+    const docs = doc.querySelector('[data-mcp-server="docs"]')!.textContent!;
+    assert.match(docs, /Disabled/);
+    assert.match(docs, /Read-only turns/);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("MCP editor defaults to per-user sign-in and shows the callback URL for the typed id", () => {
+  const dom = setup();
+  try {
+    const doc = dom.window.document;
+    doc.getElementById("mcp-add")!.click();
+    assert.equal(doc.getElementById("mcp-editor")!.classList.contains("hidden"), false);
+    const id = doc.getElementById("mcp-id") as HTMLInputElement;
+    id.value = "Atlassian";
+    id.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    assert.equal(doc.activeElement, id);
+    assert.equal(dom.window.eval("ui.mcpServers.draft.id"), "atlassian");
+    assert.equal(dom.window.eval("ui.mcpServers.draft.auth"), "oauth-user");
+    assert.equal(
+      doc.getElementById("mcp-callback")!.textContent,
+      "http://localhost/v1/connectors/oauth/atlassian/callback",
+    );
+    assert.equal((doc.getElementById("mcp-read-only") as HTMLInputElement).checked, false);
+    const auth = doc.getElementById("mcp-auth") as HTMLSelectElement;
+    auth.value = "bearer";
+    auth.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    assert.ok(doc.getElementById("mcp-bearer"));
+    assert.equal(doc.getElementById("mcp-issuer"), null);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("MCP saves send only the fields for the chosen authentication and never empty secrets", async () => {
+  const calls = mcpApi({ put: { ok: true, data: { tools: ["search", "create_issue"] } } });
+  const s = new McpServersState();
+  s.edit();
+  s.change("id", "atlassian");
+  s.change("name", "Atlassian");
+  s.change("url", "https://mcp.atlassian.com/v1/mcp");
+  await s.save();
+  assert.deepEqual(calls[0], {
+    method: "PUT",
+    path: "/api/mcp-servers/atlassian",
+    body: {
+      name: "Atlassian",
+      url: "https://mcp.atlassian.com/v1/mcp",
+      auth: "oauth-user",
+      readOnly: false,
+      enabled: true,
+    },
+  });
+  assert.equal(s.message, "Saved. 2 tools found.");
+  assert.equal(s.editor, false);
+
+  calls.length = 0;
+  s.list = [{ ...gitlabServer, auth: "bearer", hasBearerToken: true, clientId: undefined, oauthScopes: undefined }];
+  s.edit(s.list[0]);
+  await s.save();
+  assert.equal(calls[0]!.body.bearerToken, undefined, "an untouched secret keeps the stored one");
+  assert.equal(calls[0]!.body.auth, "bearer");
+});
+
+test("MCP edits keep discovered scopes and validate before calling the API", async () => {
+  const calls = mcpApi();
+  const s = new McpServersState();
+  s.list = [gitlabServer];
+  s.edit(gitlabServer);
+  assert.equal(s.draft.oauthScopes, "mcp");
+  await s.save();
+  assert.equal(calls[0]!.body.oauthScopes, "mcp");
+  assert.equal(calls[0]!.body.clientId, "dyn-1");
+
+  calls.length = 0;
+  s.edit();
+  s.change("id", "plain");
+  s.change("url", "http://plain.example/mcp");
+  await s.save();
+  assert.equal(s.message, "The server URL must use HTTPS.");
+  s.change("url", "https://plain.example/mcp");
+  s.change("auth", "bearer");
+  await s.save();
+  assert.equal(s.message, "Bearer authentication needs a token.");
+  s.change("id", "1bad");
+  await s.save();
+  assert.match(s.message, /ID must be/);
+  assert.equal(calls.length, 0);
+});
+
+test("MCP enable toggles skip the tools probe and admin-only failures are explained", async () => {
+  const calls = mcpApi();
+  const s = new McpServersState();
+  await s.setEnabled(gitlabServer, false);
+  assert.deepEqual(calls[0], {
+    method: "PUT",
+    path: "/api/mcp-servers/gitlab",
+    body: {
+      name: "GitLab",
+      url: "https://gitlab.com/api/v4/mcp",
+      auth: "oauth-user",
+      readOnly: false,
+      enabled: false,
+      validate: false,
+    },
+  });
+  mcpApi({ status: 403 });
+  await s.load();
+  assert.equal(s.message, "Only an org admin can manage MCP servers.");
+  mcpApi({ status: 404 });
+  await s.load();
+  assert.equal(s.available, false);
 });

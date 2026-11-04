@@ -37,7 +37,7 @@ import type {
   PendingApproval,
   PendingApprovalRecord,
 } from "../types.ts";
-import { scopeId as toScopeId, personalScope } from "../types.ts";
+import { ambientActor, parseScopeId, scopeId as toScopeId, personalScope } from "../types.ts";
 import { desktopClientForTurn, isSessionTurn, turnOriginRequestFields } from "./turn-origin.ts";
 import { resolveTurnFastMode, turnRuntimePurpose } from "./turn-options.ts";
 import { orgId } from "../config.ts";
@@ -602,12 +602,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         )
           return { status: "refused", reason: "subagent session access is no longer current" };
       }
+      const turnScopeRef = parseScopeId(deps.resolution.scopeFor(conversation, actor));
       const managedGroupRef =
-        conversation.kind === "group" &&
-        conversation.channelRef &&
-        deps.managedGroups?.recognizes(conversation.channelRef)
-          ? conversation.channelRef
+        turnScopeRef.kind === "group" && deps.managedGroups?.recognizes(turnScopeRef.ref)
+          ? turnScopeRef.ref
           : undefined;
+      const homeChannelAmbient = conversation.kind === "channel" && actor.id === ambientActor(orgId());
       const managedRosterIsCurrent = async (): Promise<boolean> => {
         if (!managedGroupRef) return true;
         const expected = new Set(input.sessionParticipantIds ?? []);
@@ -618,7 +618,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         return (
           !!current &&
           version === input.scopeVersion &&
-          rosterAdmits(current, actor.id, toScopeId("group", managedGroupRef)) &&
+          (homeChannelAmbient || rosterAdmits(current, actor.id, toScopeId("group", managedGroupRef))) &&
           current.length === expected.size &&
           current.every((id) => expected.has(id))
         );

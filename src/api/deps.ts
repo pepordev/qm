@@ -1,3 +1,4 @@
+import type { ProjectStore } from "../projects/project-store.ts";
 import type { SlackWebClientFactory } from "../slack/web-client.ts";
 import type { TeamStore } from "../teams/teams.ts";
 import type { DecisionStore } from "../decisions/store.ts";
@@ -114,6 +115,7 @@ export interface ServerDeps {
   slackEnvBotToken?: string;
   oauthStateSecret?: string;
   oauthFetch?: FetchLike;
+  mcpOAuthFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   oauthEnv?: NodeJS.ProcessEnv;
   resolveClient?: OAuthClientResolver;
   consentLinks?: ConsentLinkStore;
@@ -178,6 +180,7 @@ export interface ServerDeps {
   ambientJudgments?: AmbientJudgmentStore;
   ackEmojiPicks?: AckEmojiPickStore;
   channelPolicy?: ChannelPolicyStore;
+  projects?: Pick<ProjectStore, "slackChannel">;
   uiState?: UiStateStore;
   loopSourceTokens?: ConnectorTokenSource;
   inboxSourceRefresh?: InboxSourceRefresh;

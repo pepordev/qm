@@ -38,6 +38,8 @@ import {
 } from "./security/security-posture.ts";
 import { parseSharingPosture, type SharingPosture } from "./resolution/sharing-posture.ts";
 import { slackPluginConfigFromEnv, slackAccountConfigsFromEnv, type SlackPluginConfig } from "./slack/config.ts";
+import { parseAllowFrom } from "./slack/allow-from.ts";
+import { parseMcpDefaultServers, type McpDefaultServer } from "./mcp/mcp-defaults.ts";
 import {
   DEFAULT_CODEX_MODEL_ID,
   MODEL_PROVIDERS,
@@ -141,6 +143,8 @@ export interface Config {
   publicWebUrl?: string;
   flyAppName?: string;
   slack?: SlackPluginConfig;
+  slackAllowFrom?: string[];
+  mcpDefaultServers?: McpDefaultServer[];
   externalSlackPolicies?: ExternalSlackPolicies;
   runStore: "memory" | "postgres";
   skillSigningSecret?: string;
@@ -193,6 +197,7 @@ export interface Config {
   localSandbox: LocalSandboxEnv;
   spritesSandbox: SpritesSandboxEnv;
   smolmachinesSandbox: SmolmachinesSandboxEnv;
+  kubernetesSandbox: KubernetesSandboxEnv;
   agent37Sandbox: Agent37SandboxEnv;
   superserveSandbox: SuperserveSandboxEnv;
   e2bSandbox: E2bSandboxEnv;
@@ -558,6 +563,94 @@ function smolmachinesSandboxEnv(env: NodeJS.ProcessEnv): SmolmachinesSandboxEnv 
     ...(numEnvStrict("SANDBOX_TIMEOUT_SEC", env.SANDBOX_TIMEOUT_SEC) !== undefined
       ? { defaultTimeoutSec: numEnvStrict("SANDBOX_TIMEOUT_SEC", env.SANDBOX_TIMEOUT_SEC) }
       : {}),
+  };
+}
+
+interface KubernetesSandboxEnv {
+  namespace: string;
+  inCluster: boolean;
+  image?: string;
+  storageClassName?: string;
+  storageSize?: string;
+  cpus?: number;
+  memoryMb?: number;
+  ephemeralStorage?: string;
+  runtimeClassName?: string;
+  nodeSelector?: Record<string, string>;
+  tolerations?: Array<Record<string, unknown>>;
+  imagePullSecrets?: string[];
+  namePrefix?: string;
+  readyTimeoutSec?: number;
+  defaultTimeoutSec?: number;
+  apiUrl?: string;
+  userNamespace: boolean;
+  idleStopSec?: number;
+}
+
+function jsonEnvStrict<T>(name: string, value: string | undefined, check: (v: unknown) => v is T, shape: string) {
+  if (value === undefined || value.trim() === "") return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(`${name} is not valid JSON — set ${shape}, or unset it.`);
+  }
+  if (!check(parsed)) throw new Error(`${name} must be ${shape}.`);
+  return parsed;
+}
+
+const isStringRecord = (v: unknown): v is Record<string, string> =>
+  !!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every((x) => typeof x === "string");
+const isObjectList = (v: unknown): v is Array<Record<string, unknown>> =>
+  Array.isArray(v) && v.every((x) => !!x && typeof x === "object" && !Array.isArray(x));
+
+function kubernetesSandboxEnv(env: NodeJS.ProcessEnv): KubernetesSandboxEnv {
+  const nodeSelector = jsonEnvStrict(
+    "KUBERNETES_SANDBOX_NODE_SELECTOR",
+    env.KUBERNETES_SANDBOX_NODE_SELECTOR,
+    isStringRecord,
+    'a JSON object of string labels, e.g. {"agentpool":"sandbox"}',
+  );
+  const tolerations = jsonEnvStrict(
+    "KUBERNETES_SANDBOX_TOLERATIONS",
+    env.KUBERNETES_SANDBOX_TOLERATIONS,
+    isObjectList,
+    "a JSON array of Kubernetes toleration objects",
+  );
+  const pullSecrets = env.KUBERNETES_SANDBOX_IMAGE_PULL_SECRETS?.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const num = (key: string) => numEnvStrict(key, env[key]);
+  const cpus = num("KUBERNETES_SANDBOX_CPUS");
+  const memoryMb = num("KUBERNETES_SANDBOX_MEMORY_MB");
+  const readyTimeoutSec = num("KUBERNETES_SANDBOX_READY_TIMEOUT_SEC");
+  const idleStopSec = num("KUBERNETES_SANDBOX_IDLE_STOP_SEC");
+  const defaultTimeoutSec = num("SANDBOX_TIMEOUT_SEC");
+  return {
+    namespace: env.KUBERNETES_SANDBOX_NAMESPACE?.trim() || "qm-sandboxes",
+    inCluster: Boolean(env.KUBERNETES_SERVICE_HOST?.trim()),
+    userNamespace: env.KUBERNETES_SANDBOX_USER_NAMESPACE?.trim().toLowerCase() !== "false",
+    ...(env.KUBERNETES_SANDBOX_API_URL?.trim() ? { apiUrl: env.KUBERNETES_SANDBOX_API_URL.trim() } : {}),
+    ...(env.KUBERNETES_SANDBOX_IMAGE?.trim() ? { image: env.KUBERNETES_SANDBOX_IMAGE.trim() } : {}),
+    ...(env.KUBERNETES_SANDBOX_STORAGE_CLASS?.trim()
+      ? { storageClassName: env.KUBERNETES_SANDBOX_STORAGE_CLASS.trim() }
+      : {}),
+    ...(env.KUBERNETES_SANDBOX_STORAGE_SIZE?.trim() ? { storageSize: env.KUBERNETES_SANDBOX_STORAGE_SIZE.trim() } : {}),
+    ...(env.KUBERNETES_SANDBOX_EPHEMERAL_STORAGE?.trim()
+      ? { ephemeralStorage: env.KUBERNETES_SANDBOX_EPHEMERAL_STORAGE.trim() }
+      : {}),
+    ...(env.KUBERNETES_SANDBOX_RUNTIME_CLASS?.trim()
+      ? { runtimeClassName: env.KUBERNETES_SANDBOX_RUNTIME_CLASS.trim() }
+      : {}),
+    ...(env.KUBERNETES_SANDBOX_NAME_PREFIX?.trim() ? { namePrefix: env.KUBERNETES_SANDBOX_NAME_PREFIX.trim() } : {}),
+    ...(cpus !== undefined ? { cpus } : {}),
+    ...(memoryMb !== undefined ? { memoryMb } : {}),
+    ...(readyTimeoutSec !== undefined ? { readyTimeoutSec } : {}),
+    ...(idleStopSec !== undefined ? { idleStopSec } : {}),
+    ...(defaultTimeoutSec !== undefined ? { defaultTimeoutSec } : {}),
+    ...(nodeSelector ? { nodeSelector } : {}),
+    ...(tolerations ? { tolerations } : {}),
+    ...(pullSecrets?.length ? { imagePullSecrets: pullSecrets } : {}),
   };
 }
 
@@ -1013,6 +1106,7 @@ export function enabledSandboxBackends(config: Config): Array<Config["sandboxBac
     local: Boolean(config.localSandbox?.image),
     sprites: Boolean(config.spritesSandbox?.token),
     smolmachines: Boolean(config.smolmachinesSandbox?.token),
+    kubernetes: Boolean(config.kubernetesSandbox?.image),
     agent37: Boolean(config.agent37Sandbox?.apiKey),
     superserve: Boolean(config.superserveSandbox?.apiKey && config.superserveSandbox?.template),
     e2b: Boolean(config.e2bSandbox?.apiKey),
@@ -1041,11 +1135,12 @@ function sandboxBackendEnvStrict(value: string | undefined, name = "SANDBOX_BACK
     backend === "agent37" ||
     backend === "superserve" ||
     backend === "do-managed-agents" ||
-    backend === "porter"
+    backend === "porter" ||
+    backend === "kubernetes"
   )
     return backend;
   throw new Error(
-    `${name}=${JSON.stringify(value)} is not recognized — use aws, local, sprites, smolmachines, e2b, modal, porter, agent37, superserve, or do-managed-agents, or unset it.`,
+    `${name}=${JSON.stringify(value)} is not recognized — use aws, local, sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, or kubernetes, or unset it.`,
   );
 }
 
@@ -1282,6 +1377,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       "[config] SANDBOX_BACKEND=smolmachines without SMOLMACHINES_EGRESS_PROXY_URL — machines are created with open outbound networking and NO egress enforcement (fail-open); set SMOLMACHINES_EGRESS_PROXY_URL to allow-list only the egress proxy.",
     );
   }
+  if (env.SANDBOX_BACKEND === "kubernetes" && !env.KUBERNETES_SANDBOX_RUNTIME_CLASS?.trim()) {
+    console.warn(
+      "[config] SANDBOX_BACKEND=kubernetes without KUBERNETES_SANDBOX_RUNTIME_CLASS — sandbox pods are unprivileged containers sharing the node kernel; set a VM-isolated RuntimeClass (e.g. Kata) and dedicated nodes for untrusted workloads.",
+    );
+  }
   const dataDir = resolve(env.DATA_DIR ?? "./data");
   const porterSandboxSelected = env.SANDBOX_BACKEND === "porter";
   if (porterSandboxSelected && !env.PORTER_SANDBOX_EGRESS_PROXY_URL) {
@@ -1306,7 +1406,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   if (env.NODE_ENV === "production" && !env.SANDBOX_BACKEND?.trim()) {
     throw new Error(
-      "SANDBOX_BACKEND must be set explicitly in production — use sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, aws, or local.",
+      "SANDBOX_BACKEND must be set explicitly in production — use sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, kubernetes, aws, or local.",
     );
   }
   const sandboxBackend = sandboxBackendEnvStrict(env.SANDBOX_BACKEND);
@@ -1603,6 +1703,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(env.PUBLIC_WEB_URL ? { publicWebUrl: env.PUBLIC_WEB_URL } : {}),
     ...(env.FLY_APP_NAME ? { flyAppName: env.FLY_APP_NAME } : {}),
     ...(slack ? { slack } : {}),
+    slackAllowFrom: parseAllowFrom(env.SLACK_ALLOW_FROM),
+    mcpDefaultServers: parseMcpDefaultServers(env.MCP_DEFAULT_SERVERS),
     externalSlackPolicies,
     runStore,
     ...(env.SKILL_SIGNING_SECRET ? { skillSigningSecret: env.SKILL_SIGNING_SECRET } : {}),
@@ -1659,6 +1761,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     localSandbox: localSandboxEnv(env),
     spritesSandbox: spritesSandboxEnv(env),
     smolmachinesSandbox: smolmachinesSandboxEnv(env),
+    kubernetesSandbox: kubernetesSandboxEnv(env),
     agent37Sandbox: agent37SandboxEnv(env),
     superserveSandbox: superserveSandboxEnv(env),
     porterSandbox: porterSandboxEnv(env),

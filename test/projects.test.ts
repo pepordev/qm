@@ -12,7 +12,7 @@ import { projectRoutes } from "../src/api/routes/projects.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createDeployStore } from "../src/deploy/deploy-store.ts";
-import { createProjectStore, projectGroupRef, projectScopeId } from "../src/projects/project-store.ts";
+import { createProjectStore, projectGroupRef, projectScopeId, type Project } from "../src/projects/project-store.ts";
 import {
   createCanManageScope,
   createCanReadScope,
@@ -1276,4 +1276,443 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
   assert.deepEqual(inactiveOwnerCron.participants, new Set(["owner"]));
   await runNowSettled(built.scheduler, inactiveCron.id);
   assert.equal((await built.crons.get(inactiveCron.id))?.enabled, false);
+});
+
+test("ProjectStore delete erases the record rather than emptying its roster, so the group ref stops answering", async () => {
+  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "del" });
+  const project = await projects.create({ name: "Doomed", ownerId: "owner" });
+  await projects.addMember(project.id, "owner", "member");
+  const removed = await projects.remove(project.id, "owner");
+  assert.ok(removed.status === "ok" && removed.changed && removed.project.name === "Doomed");
+  assert.equal(await projects.get(project.id), null);
+  assert.deepEqual(await projects.listForMember("owner"), []);
+  assert.deepEqual(await projects.listForMember("member"), []);
+  assert.equal(await projects.name(projectGroupRef(project.id)), undefined);
+  assert.equal(await projects.membership(projectGroupRef(project.id), "owner"), undefined);
+});
+
+test("ProjectStore delete refuses a member who does not own the project", async () => {
+  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "shared" });
+  const project = await projects.create({ name: "Shared", ownerId: "owner" });
+  await projects.addMember(project.id, "owner", "member");
+  assert.equal((await projects.remove(project.id, "member")).status, "forbidden");
+  assert.equal((await projects.get(project.id))?.name, "Shared");
+});
+
+test("ProjectStore delete reports not_found instead of ok for an id it never stored", async () => {
+  const projects = createProjectStore(createMemoryMap(), { ...singleProcessDeps(), id: () => "absent" });
+  assert.equal((await projects.remove("missing", "owner")).status, "not_found");
+});
+
+test("ProjectStore delete refuses an owner who has been deactivated", async () => {
+  const active = new Set(["owner"]);
+  const projects = createProjectStore(createMemoryMap(), {
+    ...singleProcessDeps(),
+    id: () => "frozen",
+    isActiveMember: (p) => active.has(p),
+  });
+  const project = await projects.create({ name: "Frozen", ownerId: "owner" });
+  active.delete("owner");
+  assert.equal((await projects.remove(project.id, "owner")).status, "forbidden");
+  assert.equal((await projects.get(project.id))?.name, "Frozen");
+});
+
+test("the delete-project route leaves the project unlisted instead of reporting success and keeping it", async (t) => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-")) }));
+  const server = createInsecureTestServer(built.app, {});
+  const base = await listen(server);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await built.app.upsertDirectory([{ principalId: "owner", displayName: "Owner", type: "internal" }]);
+  const project = (await built.app.createProject("owner", "Doomed"))!;
+
+  const removed = await fetch(`${base}/v1/projects/${project.id}`, {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ principalId: "owner" }),
+  });
+
+  assert.equal(removed.status, 200);
+  assert.deepEqual(await built.app.listProjects("owner"), []);
+});
+
+test("a delete-project request naming no principal is a bad request rather than a silent no-op", async (t) => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-nobody-")) }));
+  const server = createInsecureTestServer(built.app, {});
+  const base = await listen(server);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await built.app.upsertDirectory([{ principalId: "owner", displayName: "Owner", type: "internal" }]);
+  const project = (await built.app.createProject("owner", "Kept"))!;
+
+  const answer = await fetch(`${base}/v1/projects/${project.id}`, { method: "DELETE" });
+
+  assert.equal(answer.status, 400);
+  assert.equal((await built.app.listProjects("owner")).length, 1);
+});
+
+test("a non-owner's delete-project request is refused instead of removing someone else's project", async (t) => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-intruder-")) }));
+  const server = createInsecureTestServer(built.app, {});
+  const base = await listen(server);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await built.app.upsertDirectory([
+    { principalId: "owner", displayName: "Owner", type: "internal" },
+    { principalId: "member", displayName: "Member", type: "internal" },
+  ]);
+  const project = (await built.app.createProject("owner", "Shared"))!;
+  await built.app.addProjectMember(project.id, "owner", "member");
+
+  const refused = await fetch(`${base}/v1/projects/${project.id}`, {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ principalId: "member" }),
+  });
+
+  assert.equal(refused.status, 403);
+  assert.equal((await built.app.listProjects("owner")).length, 1);
+});
+
+test("ProjectStore delete reports not_found for a project that belongs to another org", async () => {
+  const backing = createMemoryMap<Project>();
+  const foreign: Project = {
+    id: "elsewhere",
+    orgId: "some-other-org",
+    name: "Theirs",
+    ownerId: "owner",
+    memberIds: ["owner"],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  await backing.put(foreign.id, foreign);
+  const projects = createProjectStore(backing, singleProcessDeps());
+
+  assert.equal((await projects.remove(foreign.id, "owner")).status, "not_found");
+  assert.equal((await backing.get(foreign.id))?.name, "Theirs");
+});
+
+test("deleting a project records who deleted it in the audit log", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-audit-")) }));
+  try {
+    await built.app.upsertDirectory([{ principalId: "owner", displayName: "Owner", type: "internal" }]);
+    const project = (await built.app.createProject("owner", "Doomed"))!;
+
+    assert.equal((await built.app.deleteProject(project.id, "owner")).status, "ok");
+
+    const deletions = (await built.auditLog.events()).filter((event) => event.action === "project.delete");
+    assert.deepEqual(
+      deletions.map((event) => [event.principalId, event.resource, event.scopeLabel]),
+      [["owner", project.id, projectScopeId(project.id)]],
+    );
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("after a project is deleted its former member cannot open its chat or see it, and nothing it owned keeps running", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-cascade-")) }));
+  try {
+    await built.app.upsertDirectory([
+      { principalId: "owner", displayName: "Owner", type: "internal" },
+      { principalId: "member", displayName: "Member", type: "internal" },
+    ]);
+    const project = (await built.app.createProject("owner", "Doomed"))!;
+    const scope = projectScopeId(project.id);
+    await built.app.addProjectMember(project.id, "owner", "member");
+    const threadRef = "web:owner:doomed";
+    const conversation = { kind: "group" as const, channelRef: projectGroupRef(project.id), threadRef, audience: [] };
+    assert.equal(
+      (await built.app.turn({ surface: "web", actor: { externalId: "owner" }, conversation, text: "PLAN" })).status,
+      "ok",
+    );
+    const session = (await built.sessions.getByThread(threadRef))!;
+    assert.ok(await built.app.getSessionForViewer(session.id, "member"), "the member could open the chat before");
+    const cron = await built.app.createCron({
+      ownerScopeId: scope,
+      owner: "member",
+      createdBy: "member",
+      action: "weekly digest",
+      schedule: { everyMs: 60_000 },
+    });
+    const hook = await built.app.createWebhook({
+      action: "triage",
+      verification: { scheme: "github", secret: "s" },
+      owner: "owner",
+      createdBy: "owner",
+      ownerScopeId: scope,
+    });
+    const { artifact: file } = await built.files.put({
+      id: "doomed-notes",
+      ownerScopeId: scope,
+      createdBy: "member",
+      name: "notes.txt",
+      path: "notes.txt",
+      mimetype: "text/plain",
+      data: Buffer.from("notes"),
+      direction: "out",
+    });
+    const skill = await built.skills.create({
+      scopeId: scope,
+      manifest: { name: "doomed-skill", description: "x", requiredCapabilities: [], body: "..." },
+      createdBy: "owner",
+    });
+
+    assert.equal((await built.app.deleteProject(project.id, "owner")).status, "ok");
+
+    assert.equal(await built.app.getSessionForViewer(session.id, "member"), null);
+    assert.deepEqual(await built.app.listSessions("member"), []);
+    assert.deepEqual(await built.app.listProjects("member"), []);
+    assert.equal(
+      (await built.app.listContexts("member")).some((c) => c.kind === "group"),
+      false,
+    );
+    assert.equal(
+      (await built.app.turn({ surface: "web", actor: { externalId: "member" }, conversation, text: "still here?" }))
+        .status,
+      "refused",
+    );
+    assert.equal((await built.crons.get(cron.id))?.archived, true, "the project's schedule keeps waking up");
+    assert.equal((await built.app.getWebhook(hook.id))?.enabled, false, "the project's webhook still accepts events");
+    assert.equal(await built.files.get(file.id), null, "the project's file is still served");
+    assert.equal((await built.skills.get(skill.id))?.status, "archived");
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("Slack conversations in a project's home channel live in the project workspace", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-home-channel-")) }));
+  await built.app.upsertDirectory([
+    { principalId: "owner", displayName: "Owner", type: "internal" },
+    { principalId: "member", displayName: "Member", type: "internal" },
+    { principalId: "chan-pal", displayName: "Channel Pal", type: "internal" },
+    { principalId: "late", displayName: "Late Joiner", type: "internal" },
+    { principalId: "outsider", displayName: "Outsider", type: "internal" },
+  ]);
+  const channels = [
+    { channelId: "C-ENG", name: "eng", isPrivate: false },
+    { channelId: "C-OPS", name: "ops", isPrivate: false },
+  ];
+  await built.app.upsertChannels(channels, [
+    { channelId: "C-ENG", principalId: "owner" },
+    { channelId: "C-ENG", principalId: "chan-pal" },
+    { channelId: "C-OPS", principalId: "owner" },
+  ]);
+  const project = await built.app.createProject("owner", "Home");
+  assert.ok(project);
+  const groupRef = projectGroupRef(project.id);
+  assert.equal((await built.app.addProjectMember(project.id, "owner", "member")).status, "ok");
+  assert.equal((await built.app.setProjectSlackChannel(project.id, "owner", "#eng")).status, "ok");
+
+  const slackTurn = (actor: string, threadRef: string, channelRef = "C-ENG") =>
+    built.app.turn({
+      surface: "slack",
+      liveActor: true,
+      actor: { externalId: actor },
+      conversation: {
+        kind: "channel",
+        channelRef,
+        channelName: channelRef === "C-ENG" ? "eng" : "ops",
+        threadRef,
+        audience: [{ externalId: "owner" }, { externalId: actor }],
+      },
+      text: "hello from slack",
+    });
+  const lastRun = async (threadRef: string) => {
+    const run = (await built.runs.list()).findLast(
+      (candidate) => candidate.request.conversation.threadRef === threadRef,
+    );
+    assert.ok(run);
+    return run;
+  };
+
+  assert.equal((await slackTurn("chan-pal", "ch:C-ENG:1.0")).status, "ok");
+  const session = await built.sessions.getByThread("ch:C-ENG:1.0");
+  assert.equal(session?.scopeId, project.scopeId);
+  assert.equal(session?.channelName, "eng");
+  const run = await lastRun("ch:C-ENG:1.0");
+  assert.equal(run.request.conversation.projectRef, groupRef);
+  assert.equal(run.request.scopeVersion, await built.projects.version(groupRef));
+  assert.deepEqual(new Set(run.request.sessionParticipantIds), new Set(["owner", "member", "chan-pal"]));
+  assert.deepEqual(
+    new Set(run.request.conversation.audience.map((p) => p.id)),
+    new Set(["owner", "chan-pal"]),
+    "the Slack audience is who reads the reply, not the project roster",
+  );
+  assert.deepEqual(new Set(await built.sessions.participantsOf(session!.id)), new Set(["owner", "member", "chan-pal"]));
+  assert.ok(
+    (await built.app.listSessions("member")).some((s) => s.threadRef === "ch:C-ENG:1.0"),
+    "project members see the channel conversation in the project",
+  );
+  assert.ok(await built.app.getRun(run.id, "member"), "project members may follow the channel run");
+  assert.equal(await built.sessions.scopeHasSessions("channel:C-ENG"), false);
+
+  assert.equal((await slackTurn("chan-pal", "ch:C-OPS:1.0", "C-OPS")).status, "ok");
+  assert.equal((await built.sessions.getByThread("ch:C-OPS:1.0"))?.scopeId, "channel:C-OPS");
+
+  const outsider = await slackTurn("outsider", "ch:C-ENG:2.0");
+  assert.equal(outsider.status, "refused");
+  assert.match((outsider as { reason?: string }).reason ?? "", /home of the project "Home"/);
+  assert.equal(await built.sessions.getByThread("ch:C-ENG:2.0"), null);
+
+  await built.directory.replaceChannels(channels, [
+    { channelId: "C-ENG", principalId: "owner" },
+    { channelId: "C-ENG", principalId: "chan-pal" },
+    { channelId: "C-ENG", principalId: "late" },
+    { channelId: "C-OPS", principalId: "owner" },
+  ]);
+  assert.equal(await built.projects.membership(groupRef, "late"), false);
+  assert.equal((await slackTurn("late", "ch:C-ENG:3.0")).status, "ok", "a just-joined channel member is synced in");
+  assert.equal(await built.projects.membership(groupRef, "late"), true);
+  assert.equal((await built.sessions.getByThread("ch:C-ENG:3.0"))?.scopeId, project.scopeId);
+
+  await built.sessions.getOrCreateByThread("ch:C-ENG:0.5", "channel", "channel:C-ENG", "eng", "slack");
+  assert.equal((await slackTurn("chan-pal", "ch:C-ENG:0.5")).status, "ok");
+  assert.equal(
+    (await built.sessions.getByThread("ch:C-ENG:0.5"))?.scopeId,
+    "channel:C-ENG",
+    "a thread keeps the workspace it started in",
+  );
+  assert.equal((await lastRun("ch:C-ENG:0.5")).request.conversation.projectRef, undefined);
+
+  const guestInChannel = await built.app.turn({
+    surface: "slack",
+    liveActor: true,
+    actor: { externalId: "chan-pal" },
+    conversation: {
+      kind: "channel",
+      channelRef: "C-ENG",
+      threadRef: "ch:C-ENG:5.0",
+      audience: [{ externalId: "chan-pal" }, { externalId: "outsider" }],
+    },
+    text: "who else can read this?",
+  });
+  assert.equal(guestInChannel.status, "refused", "project content never reaches people outside the project");
+
+  const ambient = await built.app.turn({
+    surface: "slack",
+    actor: { externalId: "system:ambient:default-org" },
+    conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "slack:C-ENG:ambient:6.0", audience: [] },
+    text: "ambient wake",
+    triggered: true,
+  });
+  assert.equal(ambient.status, "ok");
+  assert.equal((await built.sessions.getByThread("slack:C-ENG:ambient:6.0"))?.scopeId, project.scopeId);
+
+  await built.app.upsertDirectory([
+    { principalId: "owner", displayName: "Owner", type: "internal" },
+    { principalId: "member", displayName: "Member", type: "internal" },
+    { principalId: "chan-pal", displayName: "Channel Pal", type: "internal" },
+    { principalId: "late", displayName: "Late Joiner", type: "internal" },
+    { principalId: "outsider", displayName: "Outsider", type: "internal" },
+    { principalId: "guest@else.where", displayName: "Guest", type: "guest" },
+  ]);
+  await built.directory.replaceChannels(channels, [
+    { channelId: "C-ENG", principalId: "owner" },
+    { channelId: "C-ENG", principalId: "chan-pal" },
+    { channelId: "C-ENG", principalId: "late" },
+    { channelId: "C-ENG", principalId: "guest@else.where" },
+    { channelId: "C-OPS", principalId: "owner" },
+  ]);
+  const ambientWithGuest = await built.app.turn({
+    surface: "slack",
+    actor: { externalId: "system:ambient:default-org" },
+    conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "slack:C-ENG:ambient:6.5", audience: [] },
+    text: "ambient wake with a guest in the channel",
+    triggered: true,
+  });
+  assert.equal(ambientWithGuest.status, "refused", "the ambient worker never brings project content to guests");
+  await built.directory.replaceChannels(channels, [
+    { channelId: "C-ENG", principalId: "owner" },
+    { channelId: "C-ENG", principalId: "chan-pal" },
+    { channelId: "C-ENG", principalId: "late" },
+    { channelId: "C-OPS", principalId: "owner" },
+  ]);
+
+  const channelCron = await built.app.turn({
+    surface: "cron",
+    actor: { externalId: "owner" },
+    conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "cron:channel-owned:1", audience: [] },
+    text: "scheduled work owned by the channel",
+    triggered: true,
+  });
+  assert.equal(channelCron.status, "ok");
+  assert.equal(
+    (await built.sessions.getByThread("cron:channel-owned:1"))?.scopeId,
+    "channel:C-ENG",
+    "automation owned by the channel keeps running in the channel",
+  );
+  await built.sessions.deleteSession((await built.sessions.getByThread("cron:channel-owned:1"))!.id);
+
+  await built.app.turn({
+    surface: "web",
+    actor: { externalId: "owner" },
+    conversation: { kind: "group", channelRef: groupRef, threadRef: "web:owner:project-chat", audience: [] },
+    text: "a project web chat",
+  });
+  const smuggled = await built.app.turn({
+    surface: "web",
+    actor: { externalId: "owner" },
+    conversation: { kind: "channel", channelRef: "C-ENG", threadRef: "web:owner:project-chat", audience: [] },
+    text: "pretend this web chat is a channel thread",
+  });
+  assert.equal(smuggled.status, "refused");
+
+  const spawned = await built.app.spawnSession("owner", { scopeId: "channel:C-ENG" });
+  assert.equal(spawned?.session.scopeId, project.scopeId);
+
+  const rival = await built.app.createProject("owner", "Rival");
+  assert.ok(rival);
+  await built.sessions.deleteSession((await built.sessions.getByThread("ch:C-ENG:0.5"))!.id);
+  assert.equal((await built.app.setProjectSlackChannel(rival.id, "owner", "#eng")).status, "channel_in_use");
+
+  assert.equal((await built.app.setProjectSlackChannel(project.id, "owner", null)).status, "ok");
+  const afterUnlink = await slackTurn("owner", "ch:C-ENG:1.0");
+  assert.equal(afterUnlink.status, "refused", "a thread never silently changes workspace");
+  assert.match((afterUnlink as { reason?: string }).reason ?? "", /different workspace/);
+  assert.equal((await built.sessions.getByThread("ch:C-ENG:1.0"))?.scopeId, project.scopeId);
+  assert.equal((await slackTurn("chan-pal", "ch:C-ENG:4.0")).status, "ok");
+  assert.equal((await built.sessions.getByThread("ch:C-ENG:4.0"))?.scopeId, "channel:C-ENG");
+});
+
+test("a queued home-channel turn is refused once the project roster changes", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-home-channel-tenure-")) }));
+  await built.app.upsertDirectory([
+    { principalId: "owner", displayName: "Owner", type: "internal" },
+    { principalId: "chan-pal", displayName: "Channel Pal", type: "internal" },
+    { principalId: "outsider", displayName: "Outsider", type: "internal" },
+  ]);
+  await built.app.upsertChannels(
+    [{ channelId: "C-ENG", name: "eng", isPrivate: false }],
+    [
+      { channelId: "C-ENG", principalId: "owner" },
+      { channelId: "C-ENG", principalId: "chan-pal" },
+    ],
+  );
+  const project = await built.app.createProject("owner", "Home");
+  assert.ok(project);
+  assert.equal((await built.app.setProjectSlackChannel(project.id, "owner", "#eng")).status, "ok");
+
+  const queued = await built.app.turn({
+    surface: "slack",
+    liveActor: true,
+    actor: { externalId: "chan-pal" },
+    conversation: {
+      kind: "channel",
+      channelRef: "C-ENG",
+      threadRef: "ch:C-ENG:7.0",
+      audience: [{ externalId: "chan-pal" }],
+    },
+    text: "work that must not cross membership tenures",
+    async: true,
+  });
+  assert.equal(queued.status, "queued");
+  assert.equal((await built.app.addProjectMember(project.id, "owner", "outsider")).status, "ok");
+  built.runtime.start();
+  try {
+    const finished = await built.runs.waitFor(queued.runId!, 5_000);
+    assert.equal(finished.result?.status, "refused");
+    assert.match(finished.result?.reason ?? "", /membership changed/);
+  } finally {
+    await built.runtime.stop();
+  }
+  assert.equal(await built.sessions.getByThread("ch:C-ENG:7.0"), null);
 });

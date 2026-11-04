@@ -39,6 +39,7 @@ import {
   type ServiceCredentialInput,
 } from "../../credentials/keychain.ts";
 import { parseBotLedger } from "../../surface-cache/channel-policy-store.ts";
+import { ambientPolicyContainer } from "./context-policy.ts";
 import { authorizeUrl, PROVIDERS, type ConsentMode } from "../../connectors/oauth.ts";
 import { resolverFor } from "./connectors.ts";
 import { encodeRef, serviceCredRef } from "../../acl/resource-ref.ts";
@@ -147,11 +148,6 @@ const boolBody = (body: unknown): { value: boolean } => ({ value: !!(body as { o
 
 const MAX_ORDERS_CHARS = 20_000;
 const MAX_SOUL_CHARS = 100_000;
-
-function channelContainer(scope: string): string | undefined {
-  const { kind, ref } = parseScopeId(scope);
-  return ref && (kind === "channel" || kind === "group") ? ref : undefined;
-}
 
 export const ADMIN_RESOURCES: readonly AdminResource[] = [
   {
@@ -281,7 +277,7 @@ export const ADMIN_RESOURCES: readonly AdminResource[] = [
     kind: "custom",
     readKey: "ambientPolicy",
     get: async (deps, scope) => {
-      const ref = channelContainer(scope);
+      const ref = await ambientPolicyContainer(deps, scope);
       if (!deps.channelPolicy || !ref) return undefined;
       const p = await deps.channelPolicy.get(ref).catch(swallowAs("admin: read channel ambient policy", undefined));
       if (p === undefined) return undefined;
@@ -295,7 +291,7 @@ export const ADMIN_RESOURCES: readonly AdminResource[] = [
     apply: async (ctx, actor, scope) => {
       const deps = ctx.deps;
       if (!deps.channelPolicy) return { error: "not available on this deployment", status: 404 };
-      const ref = channelContainer(scope);
+      const ref = await ambientPolicyContainer(deps, scope);
       if (!ref) return { error: "ambient policy applies to channel and group scopes only" };
       const b = (ctx.body ?? {}) as {
         orders?: unknown;

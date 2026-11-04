@@ -16,6 +16,46 @@ fullnameOverride: ""
 
 publicUrl: ""
 
+kubernetesSandbox:
+  enabled: false
+  image: ""
+  namespace: ""
+  createNamespace: true
+  allowExistingNamespace: false
+  podSecurityEnforce: baseline
+  userNamespace: true
+  storage:
+    storageClassName: ""
+    size: 10Gi
+  resources:
+    cpus: 1
+    memoryMb: 2048
+    ephemeralStorage: 4Gi
+  runtimeClassName: ""
+  nodeSelector: {}
+  tolerations: []
+  imagePullSecrets: []
+  readyTimeoutSec: 180
+  idleStopSec: 900
+  coreApiUrl: ""
+  admissionPolicy:
+    enabled: true
+  resourceQuota:
+    enabled: true
+    hard:
+      pods: "50"
+      persistentvolumeclaims: "50"
+      requests.storage: 500Gi
+      limits.cpu: "50"
+      limits.memory: 100Gi
+  networkPolicy:
+    enabled: true
+    egressExceptCIDRs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    extraExceptCIDRs: []
+
 env: {}
 
 envFrom: []

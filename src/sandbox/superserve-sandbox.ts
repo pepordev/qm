@@ -75,35 +75,6 @@ export interface StoredSuperserveSandbox {
   createdAtMs: number;
 }
 
-export interface StoredConfigEpoch {
-  generation: number;
-}
-
-const CONFIG_EPOCH_LOCK = "superserve-config-epoch";
-
-export function createConfigEpochResolver(
-  store: DurableMap<StoredConfigEpoch>,
-  generationKey: string,
-  lock: AdvisoryLock,
-): () => Promise<number> {
-  let pending: Promise<number> | undefined;
-  const claim = (): Promise<number> =>
-    lock.withLock(CONFIG_EPOCH_LOCK, async () => {
-      const stored = await store.get(generationKey);
-      if (stored) return stored.generation;
-      const generation = (await store.entries()).reduce((high, [, seen]) => Math.max(high, seen.generation), 0) + 1;
-      await store.put(generationKey, { generation });
-      return (await store.get(generationKey))?.generation ?? generation;
-    });
-  return () => {
-    pending ??= claim().catch((err: unknown) => {
-      pending = undefined;
-      throw err;
-    });
-    return pending;
-  };
-}
-
 export interface SuperserveSandboxOptions extends BlobStagingOptions {
   client: SuperserveClient;
   namePrefix?: string;

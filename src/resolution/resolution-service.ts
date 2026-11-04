@@ -13,10 +13,11 @@ export interface ResolutionService {
 }
 
 export function conversationScope(
-  conversation: Pick<Conversation, "kind" | "channelRef" | "threadRef">,
+  conversation: Pick<Conversation, "kind" | "channelRef" | "threadRef" | "projectRef">,
   actorId: string,
 ): ScopeId {
   if (conversation.kind === "dm") return scopeId("personal", actorId);
+  if (conversation.kind === "channel" && conversation.projectRef) return scopeId("group", conversation.projectRef);
   const ref = conversation.channelRef ?? conversation.threadRef;
   if (conversation.kind === "group") return scopeId("group", ref);
   return scopeId("channel", ref);

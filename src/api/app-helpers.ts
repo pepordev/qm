@@ -27,6 +27,7 @@ import {
   createMembershipControlsScope,
 } from "../resolution/scope-membership.ts";
 import { samePerson } from "../directory/person.ts";
+import { conversationScope } from "../resolution/resolution-service.ts";
 import { actorAssertionActive } from "../identity/identity-service.ts";
 import type { Deployment } from "../deploy/deploy-store.ts";
 import { reportFailureAs, swallow } from "../util/errors.ts";
@@ -248,12 +249,13 @@ export function createAppHelpers(deps: AppDeps, app: App) {
     const conversation = run.request.conversation;
     if (conversation.kind === "dm") return samePerson(run.request.actor.id, viewer);
     if (!conversation.channelRef) return false;
-    const scope = scopeId(conversation.kind, conversation.channelRef);
+    const scope = conversationScope(conversation, run.request.actor.id);
+    const { kind, ref } = parseScopeId(scope);
     if (await principalIsCurrentSharedScopeMember(viewer, scope)) {
-      if (conversation.kind !== "group" || !isProjectGroupRef(conversation.channelRef)) return true;
-      return run.request.scopeVersion === (await deps.projects?.version(conversation.channelRef));
+      if (kind !== "group" || !isProjectGroupRef(ref)) return true;
+      return run.request.scopeVersion === (await deps.projects?.version(ref));
     }
-    if (conversation.kind !== "channel") return false;
+    if (kind !== "channel") return false;
     const isPublic = (await deps.directory.channelPrivacy?.(conversation.channelRef).catch(() => undefined)) === false;
     const active = deps.identity.isInternal(deps.identity.classify(viewer));
     return isPublic && active && principalCanReadScope(viewer, scope);

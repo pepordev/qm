@@ -1,4 +1,5 @@
 import type { ActorAssertion, TurnRequest } from "../types.ts";
+import { ambientActor } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import type { OrchestratorInput } from "../core/orchestrator.ts";
 import { samePerson } from "../directory/person.ts";
@@ -270,7 +271,7 @@ export function createAmbientHelpers(deps: AppDeps, app: App) {
         }
       : {
           surface: batch.surface,
-          actor: { externalId: `system:ambient:${orgIdOf()}` },
+          actor: { externalId: ambientActor(orgIdOf()) },
           conversation,
           deliveryTarget: batch.container,
           text: buildWakeEnvelope({
@@ -311,11 +312,17 @@ export function createAmbientHelpers(deps: AppDeps, app: App) {
     const decision = await deps.orchestrator
       .screenSecuritySteer({
         payload: req.text,
-        actor: { id: `system:ambient:${orgIdOf()}`, type: "internal" },
+        actor: { id: ambientActor(orgIdOf()), type: "internal" },
         conversation:
           batch.kind === "group"
             ? { kind: "group", threadRef: liveRef, channelRef: batch.container, isMpim: true, audience: [] }
-            : { kind: "channel", threadRef: liveRef, channelRef: batch.container, audience: [] },
+            : {
+                kind: "channel",
+                threadRef: liveRef,
+                channelRef: batch.container,
+                ...(live.request.conversation.projectRef ? { projectRef: live.request.conversation.projectRef } : {}),
+                audience: [],
+              },
         ...(session ? { sessionId: session.id } : {}),
       })
       .catch(() => "block" as const);

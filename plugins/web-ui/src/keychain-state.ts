@@ -32,6 +32,16 @@ export function isActiveGrant(
   );
 }
 
+export type ConnectorConnectionState = "connected" | "reconnect" | "disconnected";
+
+export function connectorConnectionState(p: {
+  connected?: boolean;
+  needsReconnect?: boolean;
+}): ConnectorConnectionState {
+  if (p.needsReconnect) return "reconnect";
+  return p.connected ? "connected" : "disconnected";
+}
+
 export function keychainSummary(
   providers: Array<{ connected?: boolean; needsReconnect?: boolean }>,
   credentials: KeychainCredentialState[],

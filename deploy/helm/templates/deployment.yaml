@@ -40,7 +40,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if and (eq $name "core") $root.Values.kubernetesSandbox.enabled }}
+      serviceAccountName: {{ include "qm.sandboxManager" $root }}
+      {{- else }}
       serviceAccountName: {{ include "qm.serviceAccountName" $root }}
+      {{- end }}
       {{- if and (eq $name "core") $svc.persistence.enabled }}
       securityContext:
         fsGroup: 1000
@@ -70,6 +74,35 @@ spec:
           {{- $svcHost := printf "%s-%%s.%s.svc.cluster.local" (include "qm.fullname" $root) $root.Release.Namespace }}
           {{- if ne $name "core" }}
           {{- $_ := set $wired "CORE_API_URL" (printf "http://%s:%v" (printf $svcHost "core") (index $root.Values.services "core").port) }}
+          {{- end }}
+          {{- if and (eq $name "core") $root.Values.kubernetesSandbox.enabled }}
+          {{- $ks := $root.Values.kubernetesSandbox }}
+          {{- $_ := set $wired "SANDBOX_BACKEND" "kubernetes" }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_IMAGE" $ks.image }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_NAMESPACE" (include "qm.sandboxNamespace" $root) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_STORAGE_SIZE" (toString $ks.storage.size) }}
+          {{- with $ks.storage.storageClassName }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_STORAGE_CLASS" . }}
+          {{- end }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_CPUS" (toString $ks.resources.cpus) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_MEMORY_MB" (toString $ks.resources.memoryMb) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_EPHEMERAL_STORAGE" (toString $ks.resources.ephemeralStorage) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_READY_TIMEOUT_SEC" (toString $ks.readyTimeoutSec) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_IDLE_STOP_SEC" (toString $ks.idleStopSec) }}
+          {{- with $ks.runtimeClassName }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_RUNTIME_CLASS" . }}
+          {{- end }}
+          {{- with $ks.nodeSelector }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_NODE_SELECTOR" (toJson .) }}
+          {{- end }}
+          {{- with $ks.tolerations }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_TOLERATIONS" (toJson .) }}
+          {{- end }}
+          {{- with $ks.imagePullSecrets }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_IMAGE_PULL_SECRETS" (join "," .) }}
+          {{- end }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_USER_NAMESPACE" (toString $ks.userNamespace) }}
+          {{- $_ := set $wired "KUBERNETES_SANDBOX_API_URL" ($ks.coreApiUrl | default (printf "http://%s:%v" (printf $svcHost "core") $svc.port)) }}
           {{- end }}
           {{- $authEnabled := (index $root.Values.services "auth").enabled }}
           {{- $authUpstream := "http://127.0.0.1:8099" }}

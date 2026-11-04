@@ -3,9 +3,9 @@ import { availableRuntimeError, runtimeConfigBody } from "./runtime-config.ts";
 import type { Run } from "../runs/run-store.ts";
 import { userRuntimeConfigBody } from "./runtime-config.ts";
 import { isSubagentThreadRef, stopSessionTree } from "../sessions/session-syscalls.ts";
-import type { Conversation, Principal, TurnRequest, TurnResult } from "../types.ts";
+import type { Conversation, Principal, Session, TurnRequest, TurnResult } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
-import { scopeId } from "../types.ts";
+import { ambientActor, scopeId } from "../types.ts";
 import { rosterAdmits } from "../resolution/scope-membership.ts";
 import { isHalt, routeWake, type Wake } from "../wake/wake.ts";
 import type { OrchestratorInput } from "../core/orchestrator.ts";
@@ -14,7 +14,7 @@ import { conversationScope } from "../resolution/resolution-service.ts";
 import { isTerminal, leaseLapsed } from "../runs/run-store.ts";
 import type { SessionStateEvent } from "../runs/session-state-bus.ts";
 import { turnModelOptions, turnRuntimePurpose, validateWebTurnModelOptions } from "../core/turn-options.ts";
-import { isProjectGroupRef, projectIdFromGroupRef } from "../projects/project-store.ts";
+import { isProjectGroupRef, projectGroupRef, projectIdFromGroupRef } from "../projects/project-store.ts";
 import { samePerson } from "../directory/person.ts";
 import {
   defaultModelForHarness,
@@ -101,6 +101,17 @@ export function createTurnMethods(
     };
     return deps.advisoryLock ? deps.advisoryLock.withLock("session-tree-admission", stop) : stop();
   }
+  async function channelHomeProjectRef(req: TurnRequest, thread: Session | null): Promise<string | undefined> {
+    const { kind, channelRef } = req.conversation;
+    if (kind !== "channel" || !channelRef || !deps.projects) return undefined;
+    const project = await deps.projects.linkedTo(channelRef);
+    if (!project) return undefined;
+    const home = projectGroupRef(project.id);
+    if (thread) return thread.type === "channel" && thread.scopeId === scopeId("group", home) ? home : undefined;
+    const ownedAutomation =
+      resolveTurnOrigin(req).kind === "automation" && req.actor.externalId !== ambientActor(orgIdOf());
+    return ownedAutomation ? undefined : home;
+  }
   return {
     async turn(req: TurnRequest, replay?: { signalDedupKey: string }): Promise<TurnResult> {
       const startedAt = performance.now();
@@ -128,11 +139,22 @@ export function createTurnMethods(
       let sessionParticipantIds: string[] | undefined;
       const conversationRef = req.conversation.channelRef;
       const projectGroup = req.conversation.kind === "group" && !!conversationRef && isProjectGroupRef(conversationRef);
-      const projectId = projectGroup ? projectIdFromGroupRef(conversationRef) : null;
+      const channelThread =
+        req.conversation.kind === "channel" ? await deps.sessions.getByThread(req.conversation.threadRef) : null;
+      const homeProjectRef = await channelHomeProjectRef(req, channelThread);
+      const managedRef = projectGroup ? conversationRef : homeProjectRef;
+      const projectId = managedRef ? projectIdFromGroupRef(managedRef) : null;
+      const scopeConversation = { ...req.conversation, ...(homeProjectRef ? { projectRef: homeProjectRef } : {}) };
+      const turnScope = conversationScope(scopeConversation, actor.id);
+      if (channelThread && channelThread.scopeId !== turnScope)
+        return {
+          status: "refused",
+          reason: "this thread belongs to a different workspace now; start a new thread to continue",
+        };
 
-      if (projectGroup) {
+      if (managedRef) {
         if (!projectId) return { status: "refused", reason: "you're not a member of that context" };
-        const project = await deps.projects?.get(projectId);
+        let project = await deps.projects?.get(projectId);
         if (
           !project ||
           project.orgId !== orgIdOf() ||
@@ -140,19 +162,56 @@ export function createTurnMethods(
         ) {
           return { status: "refused", reason: "you're not a member of that context" };
         }
-        const roster = (await deps.projects?.members(conversationRef)) ?? [];
-        const activeMemberIds = roster.filter((memberId) => deps.identity.isInternal(deps.identity.classify(memberId)));
-        if (!rosterAdmits(activeMemberIds, actor.id, scopeId("group", conversationRef)))
-          return { status: "refused", reason: "you're not a member of that context" };
-        projectAudience = await Promise.all(
-          activeMemberIds.map(async (memberId) => {
-            if (memberId === actor.id) return actor;
-            const principal = deps.identity.classify(memberId);
-            const member = await deps.directory.get(memberId).catch(() => null);
-            return member?.displayName ? { ...principal, displayName: member.displayName } : principal;
-          }),
-        );
-        projectName = project.name;
+        const activeRoster = async () =>
+          ((await deps.projects?.members(managedRef)) ?? []).filter((memberId) =>
+            deps.identity.isInternal(deps.identity.classify(memberId)),
+          );
+        const homeAmbient = !projectGroup && actor.id === ambientActor(orgIdOf());
+        const channelRoster =
+          homeAmbient && conversationRef
+            ? await deps.directory.conversationMembers("channel", conversationRef).catch(() => undefined)
+            : undefined;
+        const homeAudience = projectGroup
+          ? []
+          : [
+              ...(req.conversation.audience ?? []).map((a) => deps.identity.classify(a.externalId, a.isExternalGuest)),
+              ...(channelRoster ?? []).map((m) => deps.identity.classify(m.principalId, m.type !== "internal")),
+            ];
+        const audienceKnown = !homeAmbient || !!channelRoster?.length;
+        const admits = (roster: readonly string[]) => {
+          const members = new Set(roster);
+          return (
+            audienceKnown &&
+            (homeAmbient || rosterAdmits(roster, actor.id, scopeId("group", managedRef))) &&
+            homeAudience.every((p) => p.id === actor.id || (p.type === "internal" && members.has(p.id)))
+          );
+        };
+        let activeMemberIds = await activeRoster();
+        if (!projectGroup && !admits(activeMemberIds) && project.slackChannel) {
+          await h
+            .syncProjectChannelRoster(project, "directory-sync")
+            .catch(swallowAs("turn: home channel roster sync", undefined));
+          project = (await deps.projects?.get(projectId)) ?? project;
+          activeMemberIds = await activeRoster();
+        }
+        if (!admits(activeMemberIds))
+          return {
+            status: "refused",
+            reason: projectGroup
+              ? "you're not a member of that context"
+              : `this channel is the home of the project "${project.name}"; only its members can use me here, and not everyone in this conversation is one`,
+          };
+        if (projectGroup) {
+          projectAudience = await Promise.all(
+            activeMemberIds.map(async (memberId) => {
+              if (memberId === actor.id) return actor;
+              const principal = deps.identity.classify(memberId);
+              const member = await deps.directory.get(memberId).catch(() => null);
+              return member?.displayName ? { ...principal, displayName: member.displayName } : principal;
+            }),
+          );
+          projectName = project.name;
+        }
         projectVersion = String(project.updatedAt);
         sessionParticipantIds = [...activeMemberIds];
       } else if (req.surface === "web" && req.conversation.kind !== "dm") {
@@ -169,20 +228,16 @@ export function createTurnMethods(
         const target = await deps.sessions.getByThread(req.conversation.threadRef);
         if (
           !target?.spawnMeta ||
-          target.scopeId !== conversationScope(req.conversation, actor.id) ||
+          target.scopeId !== turnScope ||
           !(await deps.sessions.getForParticipant(target.id, actor.id)) ||
           !(await h.principalCanWriteScope(actor.id, target.scopeId))
         )
           return { status: "refused", reason: "you cannot continue that subagent session" };
       }
       const orgRuntimeScope = scopeId("org", orgIdOf());
-      const turnRuntimeScope =
-        req.conversation.kind === "dm"
-          ? scopeId("personal", actor.id)
-          : scopeId(req.conversation.kind, req.conversation.channelRef ?? req.conversation.threadRef);
       const [storedOrgRuntime, storedTurnRuntime] = await Promise.all([
         deps.config.getRuntimeSelectionDurable(orgRuntimeScope),
-        turnRuntimeScope === orgRuntimeScope ? null : deps.config.getRuntimeSelectionDurable(turnRuntimeScope),
+        turnScope === orgRuntimeScope ? null : deps.config.getRuntimeSelectionDurable(turnScope),
       ]);
       const needsOpenRouterCatalog = [storedOrgRuntime?.modelId, storedTurnRuntime?.modelId].some(
         (modelId) => modelId && !resolveModel(modelId),
@@ -193,8 +248,8 @@ export function createTurnMethods(
 
       async function withCurrentProjectRoster<T>(fn: () => Promise<T>): Promise<T | null> {
         if (!projectId || !deps.projects) return fn();
-        if (!conversationRef || !projectVersion) return null;
-        return (await deps.projects.withVersion(conversationRef, projectVersion, fn)) ?? null;
+        if (!managedRef || !projectVersion) return null;
+        return (await deps.projects.withVersion(managedRef, projectVersion, fn)) ?? null;
       }
 
       const approvedRequest = req.approval ? (await deps.approvals?.get(req.approval.requestId))?.request : undefined;
@@ -216,25 +271,19 @@ export function createTurnMethods(
       const individualAuth = modelAccount !== "company";
       const runtimePurpose = turnRuntimePurpose(req, isSubagentThreadRef(req.conversation.threadRef));
       if (req.triggered && (req.model || req.harness)) {
-        const choices = await runtimeConfigBody(
-          { deps },
-          conversationScope(req.conversation, actor.id),
-          undefined,
-          runtimePurpose,
-          {
-            ...(req.harness && isHarnessId(req.harness) ? { harnessId: req.harness } : {}),
-            ...(req.model ? { modelId: req.model } : {}),
-            ...(req.thinkingLevel ? { effortLevel: req.thinkingLevel } : {}),
-            ...(typeof req.fastMode === "boolean" ? { fastMode: req.fastMode } : {}),
-          },
-        );
+        const choices = await runtimeConfigBody({ deps }, turnScope, undefined, runtimePurpose, {
+          ...(req.harness && isHarnessId(req.harness) ? { harnessId: req.harness } : {}),
+          ...(req.model ? { modelId: req.model } : {}),
+          ...(req.thinkingLevel ? { effortLevel: req.thinkingLevel } : {}),
+          ...(typeof req.fastMode === "boolean" ? { fastMode: req.fastMode } : {}),
+        });
         const harness = req.harness ?? choices.effective.harnessId;
         const model = req.model ?? choices.effective.modelId;
         const error = !isHarnessId(harness)
           ? "harness_not_approved"
           : await availableRuntimeError(
               { deps },
-              conversationScope(req.conversation, actor.id),
+              turnScope,
               {
                 harnessId: harness,
                 modelId: model,
@@ -251,8 +300,7 @@ export function createTurnMethods(
         const threadRef = req.conversation.threadRef;
         const existing = await deps.sessions.getByThread(threadRef);
         if (existing) {
-          const claimed = conversationScope(req.conversation, actor.id);
-          if (existing.scopeId !== claimed) {
+          if (existing.scopeId !== turnScope) {
             return { status: "refused", reason: "that conversation lives in a different context" };
           }
           if (!(await h.mayWriteSession(actor.id, existing)))
@@ -261,14 +309,13 @@ export function createTurnMethods(
           return { status: "refused", reason: "you can only start a new conversation on your own thread" };
         }
         const org = scopeId("org", orgIdOf());
-        const targetScope = conversationScope(req.conversation, actor.id);
         const fallbackHarness = harnessIdOrPi(deps.harnessId);
         const runtimeFallback = deps.runtimeFallback ?? {
           harnessId: fallbackHarness,
           modelId: defaultModelForHarness(fallbackHarness),
         };
         if (individualAuth && (req.model || req.harness)) {
-          const available = await userRuntimeConfigBody({ deps }, targetScope, actor.id);
+          const available = await userRuntimeConfigBody({ deps }, turnScope, actor.id);
           const harness = req.harness ?? available.effective.harnessId;
           const model = req.model ?? available.effective.modelId;
           if (!available.modelsByHarness[harness]?.includes(model))
@@ -296,7 +343,7 @@ export function createTurnMethods(
             runtime = await resolveRuntimeChoiceDurable(
               deps.config,
               org,
-              targetScope,
+              turnScope,
               runtimeFallback,
               {
                 ...(req.harness && isHarnessId(req.harness) ? { harnessId: req.harness } : {}),
@@ -368,6 +415,7 @@ export function createTurnMethods(
         kind: req.conversation.kind,
         threadRef: req.conversation.threadRef,
         ...(req.conversation.channelRef ? { channelRef: req.conversation.channelRef } : {}),
+        ...(homeProjectRef ? { projectRef: homeProjectRef } : {}),
         ...(projectName || req.conversation.channelName
           ? { channelName: projectName ?? req.conversation.channelName }
           : {}),
@@ -435,7 +483,7 @@ export function createTurnMethods(
         ...(projectVersion ? { scopeVersion: projectVersion } : {}),
       };
 
-      if (projectGroup && req.approval) {
+      if (managedRef && req.approval) {
         const [approval, approvalSession] = await Promise.all([
           deps.approvals?.get(req.approval.requestId),
           deps.sessions.getByThread(conversation.threadRef),

@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isActiveGrant, isExpiredCredential, KeychainOperations, keychainSummary } from "../src/keychain-state.ts";
+import {
+  connectorConnectionState,
+  isActiveGrant,
+  isExpiredCredential,
+  KeychainOperations,
+  keychainSummary,
+} from "../src/keychain-state.ts";
 
 test("reset invalidates identity-bound loads and operations", () => {
   const operations = new KeychainOperations();
@@ -140,4 +146,11 @@ test("an inline credential card decides through the keychain approval route, not
       ["/api/keychain/approvals/a3", "deny"],
     ],
   );
+});
+
+test("linked accounts say connected explicitly, and a failed refresh wins over connected", () => {
+  assert.equal(connectorConnectionState({ connected: true }), "connected");
+  assert.equal(connectorConnectionState({ connected: true, needsReconnect: true }), "reconnect");
+  assert.equal(connectorConnectionState({ connected: false }), "disconnected");
+  assert.equal(connectorConnectionState({}), "disconnected");
 });

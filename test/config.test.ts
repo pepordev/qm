@@ -980,3 +980,48 @@ test("a subscription-only company ChatGPT deployment defaults pi to the plain Co
   );
   assert.equal(configuredModelForHarness(base, "pi"), undefined);
 });
+
+test("kubernetes sandbox env: storage class, claim size, placement and validation", () => {
+  const config = loadConfig({
+    SANDBOX_BACKEND: "kubernetes",
+    KUBERNETES_SANDBOX_IMAGE: " registry.example/qm-sandbox@sha256:abc ",
+    KUBERNETES_SANDBOX_NAMESPACE: "qm-sbx",
+    KUBERNETES_SANDBOX_STORAGE_CLASS: "az-disk-retain",
+    KUBERNETES_SANDBOX_STORAGE_SIZE: "25Gi",
+    KUBERNETES_SANDBOX_CPUS: "2",
+    KUBERNETES_SANDBOX_MEMORY_MB: "4096",
+    KUBERNETES_SANDBOX_RUNTIME_CLASS: "kata-vm-isolation",
+    KUBERNETES_SANDBOX_NODE_SELECTOR: '{"agentpool":"sandbox"}',
+    KUBERNETES_SANDBOX_TOLERATIONS: '[{"key":"sandbox","operator":"Exists","effect":"NoSchedule"}]',
+    KUBERNETES_SANDBOX_IMAGE_PULL_SECRETS: "regcred, other",
+  });
+  assert.equal(config.sandboxBackend, "kubernetes");
+  const k = config.kubernetesSandbox;
+  assert.equal(k.image, "registry.example/qm-sandbox@sha256:abc");
+  assert.equal(k.namespace, "qm-sbx");
+  assert.equal(k.storageClassName, "az-disk-retain");
+  assert.equal(k.storageSize, "25Gi");
+  assert.equal(k.cpus, 2);
+  assert.equal(k.memoryMb, 4096);
+  assert.equal(k.runtimeClassName, "kata-vm-isolation");
+  assert.deepEqual(k.nodeSelector, { agentpool: "sandbox" });
+  assert.equal(k.tolerations?.length, 1);
+  assert.deepEqual(k.imagePullSecrets, ["regcred", "other"]);
+  assert.ok(enabledSandboxBackends(config).includes("kubernetes"));
+
+  const bare = loadConfig({});
+  assert.equal(bare.kubernetesSandbox.namespace, "qm-sandboxes");
+  assert.equal(bare.kubernetesSandbox.storageClassName, undefined);
+  assert.ok(!enabledSandboxBackends(bare).includes("kubernetes"), "no image, not offered");
+
+  assert.throws(() => loadConfig({ KUBERNETES_SANDBOX_NODE_SELECTOR: "nope" }), /NODE_SELECTOR is not valid JSON/);
+  assert.throws(() => loadConfig({ KUBERNETES_SANDBOX_NODE_SELECTOR: '{"a":1}' }), /NODE_SELECTOR must be/);
+  assert.throws(() => loadConfig({ KUBERNETES_SANDBOX_TOLERATIONS: '{"key":"x"}' }), /TOLERATIONS must be/);
+  assert.throws(() => loadConfig({ KUBERNETES_SANDBOX_CPUS: "many" }), /KUBERNETES_SANDBOX_CPUS/);
+});
+
+test("the Slack allowlist is read even when bot tokens come from the admin UI", () => {
+  const config = loadConfig({ SLACK_ALLOW_FROM: "@Enreach.com, ops@partner.example enreach.com" });
+  assert.equal(config.slack, undefined);
+  assert.deepEqual(config.slackAllowFrom, ["enreach.com", "ops@partner.example"]);
+});

@@ -17,6 +17,7 @@ const providerCoverage: Record<SandboxBackendName, true> = {
   agent37: true,
   superserve: true,
   "do-managed-agents": true,
+  kubernetes: true,
 };
 
 export const sandboxProviders = Object.keys(providerCoverage) as SandboxBackendName[];

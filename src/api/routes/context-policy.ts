@@ -3,12 +3,18 @@ import { parseBotLedger } from "../../surface-cache/channel-policy-store.ts";
 import { sendJson } from "../http.ts";
 import { audit, isObj } from "./shared.ts";
 import { type ApiCtx, type Route } from "./route.ts";
+import type { ServerDeps } from "../deps.ts";
 
 const MAX_ORDERS_CHARS = 20_000;
 
-function channelContainer(scope: string): string | undefined {
+export async function ambientPolicyContainer(
+  deps: Pick<ServerDeps, "projects">,
+  scope: string,
+): Promise<string | undefined> {
   const { kind, ref } = parseScopeId(scope);
-  return ref && (kind === "channel" || kind === "group") ? ref : undefined;
+  if (!ref || (kind !== "channel" && kind !== "group")) return undefined;
+  const home = kind === "group" ? await deps.projects?.slackChannel(ref) : undefined;
+  return home?.channelId ?? ref;
 }
 
 async function memberScope(ctx: ApiCtx, principalId: string, scope: string): Promise<boolean> {
@@ -22,7 +28,7 @@ export async function getContextPolicy(ctx: ApiCtx): Promise<void> {
   const scope = (url.searchParams.get("scope") ?? "").trim();
   if (!principalId || !scope)
     return sendJson(res, 400, { error: "bad_request", message: "principalId and scope required" });
-  const container = channelContainer(scope);
+  const container = await ambientPolicyContainer(deps, scope);
   if (!container)
     return sendJson(res, 400, {
       error: "bad_request",
@@ -49,7 +55,7 @@ export async function setContextPolicy(ctx: ApiCtx): Promise<void> {
   const scope = typeof b.scope === "string" ? b.scope.trim() : "";
   if (!principalId || !scope)
     return sendJson(res, 400, { error: "bad_request", message: "principalId and scope required" });
-  const container = channelContainer(scope);
+  const container = await ambientPolicyContainer(deps, scope);
   if (!container)
     return sendJson(res, 400, {
       error: "bad_request",

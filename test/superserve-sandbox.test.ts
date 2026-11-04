@@ -4,12 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createConfigEpochResolver,
   createSuperserveSandbox,
   SUPERSERVE_METADATA,
-  type StoredConfigEpoch,
   type StoredSuperserveSandbox,
 } from "../src/sandbox/superserve-sandbox.ts";
+import { createConfigEpochResolver, type StoredConfigEpoch } from "../src/sandbox/config-epoch.ts";
 import { sandboxScopeName } from "../src/sandbox/exec-sandbox-base.ts";
 import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
 import { supportsProcessSessions, computerVerdict } from "../src/sandbox/sandbox.ts";

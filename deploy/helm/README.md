@@ -43,7 +43,10 @@ Bring these before installing:
 
 - Kubernetes, Helm 3, a reachable durable Postgres database, and backups.
 - A supported sandbox backend and its credentials. Kubernetes hosting does not
-  configure sandbox provisioning or app hosting automatically.
+  configure sandbox provisioning or app hosting automatically, unless you enable
+  `kubernetesSandbox`: agent computers then run as unprivileged pods in a sandbox
+  namespace of this cluster, each scope with a home claim of the configured storage
+  class and size (see [Kubernetes sandboxes](../../docs/kubernetes-sandbox.md)).
 - DNS and an ingress controller. For TLS, provision the referenced certificate or
   install cert-manager with the configured ClusterIssuer.
 - The signing/encryption secrets, portal session secret, first administrator grant,

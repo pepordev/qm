@@ -26,6 +26,7 @@ function makeCtx(over: {
   body?: unknown;
   contexts?: string[];
   store?: ReturnType<typeof createMemoryChannelPolicyStore>;
+  homeChannels?: Record<string, string>;
 }): { ctx: ApiCtx; out: { status: number; body: unknown }; store: ReturnType<typeof createMemoryChannelPolicyStore> } {
   const { res, out } = fakeRes();
   const store = over.store ?? createMemoryChannelPolicyStore();
@@ -40,6 +41,12 @@ function makeCtx(over: {
     },
     deps: {
       channelPolicy: store,
+      projects: {
+        slackChannel: async (ref: string) => {
+          const channelId = over.homeChannels?.[ref];
+          return channelId ? { channelId, channelName: channelId, linkedBy: "owner", linkedAt: 1 } : undefined;
+        },
+      },
       auditLog: { record: (e: unknown) => audits.push(e) },
     },
   } as unknown as ApiCtx;
@@ -172,4 +179,37 @@ test("a stale baseUpdatedAt bounces instead of reverting a concurrent edit", asy
   await setContextPolicy(fresh.ctx);
   assert.equal(fresh.out.status, 200);
   assert.equal((await store.get("C3"))?.orders, "v2");
+});
+
+test("a project with a home channel reads and writes the channel's policy, which Slack ambient uses", async () => {
+  const store = createMemoryChannelPolicyStore();
+  await store.set("C-HOME", "", { setBy: "owner", bots: { "adp-upgrade-ci": { mode: "user" } } });
+  const homeChannels = { "web-project-p1": "C-HOME" };
+  const read = makeCtx({
+    url: "http://x/v1/contexts/policy?principalId=alice&scope=group:web-project-p1",
+    contexts: ["group:web-project-p1"],
+    store,
+    homeChannels,
+  });
+  await getContextPolicy(read.ctx);
+  assert.equal(read.out.status, 200);
+  const policy = (read.out.body as { policy: { bots: Record<string, { mode: string }>; updatedAt: number } }).policy;
+  assert.equal(policy.bots["adp-upgrade-ci"]!.mode, "user");
+
+  const write = makeCtx({
+    body: {
+      principalId: "alice",
+      scope: "group:web-project-p1",
+      orders: "watch the pipeline",
+      bots: { "adp-upgrade-ci": { mode: "action" } },
+      baseUpdatedAt: policy.updatedAt,
+    },
+    contexts: ["group:web-project-p1"],
+    store,
+    homeChannels,
+  });
+  await setContextPolicy(write.ctx);
+  assert.equal(write.out.status, 200);
+  assert.equal((await store.get("C-HOME"))?.bots["adp-upgrade-ci"]?.mode, "action");
+  assert.equal(await store.get("web-project-p1"), null);
 });

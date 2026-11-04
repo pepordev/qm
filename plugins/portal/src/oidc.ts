@@ -135,9 +135,19 @@ export interface PrincipalRule {
   allowedEmailDomain?: string;
   allowedEmails?: readonly string[];
   requireCoreAdmission?: boolean;
+  emailVerifiedClaim?: string;
 }
 
 type PrincipalArgs = { sub: string; claims: Record<string, unknown>; userinfo: Record<string, unknown> };
+
+function emailVerified(rule: PrincipalRule, args: PrincipalArgs): boolean {
+  if (!rule.emailVerifiedClaim) {
+    const verified = args.userinfo.email_verified;
+    return verified === true || verified === "true";
+  }
+  const verified = args.claims[rule.emailVerifiedClaim];
+  return verified === true || verified === "true" || verified === 1 || verified === "1";
+}
 
 function envRefusal(rule: PrincipalRule, email: string, args: PrincipalArgs): string | null {
   if (
@@ -163,8 +173,7 @@ export async function resolvePrincipal(
   if (rule.claim === "sub" && !rule.requireCoreAdmission) return { sub: args.sub };
   const rawEmail = args.userinfo.email;
   if (typeof rawEmail !== "string" || !rawEmail.includes("@")) throw new Error("identity provider returned no email");
-  const verified = args.userinfo.email_verified;
-  if (verified !== true && verified !== "true") throw new Error("email is not verified by the identity provider");
+  if (!emailVerified(rule, args)) throw new Error("email is not verified by the identity provider");
   const email = rawEmail.trim().toLowerCase();
   const refusal = envRefusal(rule, email, args);
   if (refusal || rule.requireCoreAdmission) {
