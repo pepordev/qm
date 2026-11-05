@@ -21,6 +21,20 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm run audit:prod \
   && rm -rf /root/.npm /tmp/node-compile-cache
 
+# pi-ai hardcodes the Claude Code version it reports when the Anthropic credential
+# is a subscription OAuth token (`claude-cli/<version>` user-agent, see
+# node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js), and Anthropic
+# refuses newer models to that identity once the version falls behind their support
+# cutoff. Keep it in step with the CLI we ship to the sandboxes: fly/Dockerfile,
+# deploy/e2b/e2b.Dockerfile and superserve/templates/qm-agent.ts carry the same
+# value, and test/claude-code-version.test.ts asserts they agree.
+ARG CLAUDE_CODE_VERSION=2.1.318
+RUN set -eu; \
+  file=node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js; \
+  grep -q 'const claudeCodeVersion = "[0-9][0-9.]*";' "$file"; \
+  sed -i -E "s/const claudeCodeVersion = \"[0-9][0-9.]*\";/const claudeCodeVersion = \"${CLAUDE_CODE_VERSION}\";/" "$file"; \
+  grep -q "const claudeCodeVersion = \"${CLAUDE_CODE_VERSION}\";" "$file"
+
 COPY --from=connector-sdk-build /app/.generated/connector-sdk ./.generated/connector-sdk
 COPY src ./src
 COPY cli/src/canonical-json.ts cli/src/credential-paths.ts cli/src/render-job-command.ts cli/src/render-source.ts cli/src/scope-storage-key.ts cli/src/tool-descriptor.ts ./cli/src/
