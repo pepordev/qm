@@ -47,13 +47,15 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
   const servers = await ctx.deps.mcpServers.list();
   return sendJson(ctx.res, 200, {
     servers: servers.map(redact),
-    tools: ctx.deps.mcpToolService?.toolDefs().map(({ name, serverId, description, readOnly, needsApproval }) => ({
-      name,
-      serverId,
-      description,
-      readOnly,
-      needsApproval,
-    })),
+    tools: (await ctx.deps.mcpToolService?.toolDefs())?.map(
+      ({ name, serverId, description, readOnly, needsApproval }) => ({
+        name,
+        serverId,
+        description,
+        readOnly,
+        needsApproval,
+      }),
+    ),
   });
 }
 
@@ -85,11 +87,14 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       message: "url must not carry credentials, query, or fragment",
     });
   }
-  const auth = (b.auth ?? "none") as McpServerAuthMode;
+  const existing = await ctx.deps.mcpServers.get(id);
+  let discovered: DiscoveredOAuth | undefined;
+  const discover = async () => (discovered ??= await discoverOAuth(parsed));
+  const probe = !b.auth && !existing && b.validate !== false && parsed.protocol === "https:";
+  const auth = (b.auth ?? (probe && (await discover()).authorize ? "oauth-user" : "none")) as McpServerAuthMode;
   if (!AUTH_MODES.includes(auth)) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: `auth must be one of ${AUTH_MODES.join(", ")}` });
   }
-  const existing = await ctx.deps.mcpServers.get(id);
   const approval = b.approval ?? existing?.approval ?? "annotations";
   if (!APPROVAL_POLICIES.includes(approval)) {
     return sendJson(ctx.res, 400, {
@@ -123,6 +128,13 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       message:
         "attestActor requires catalog, shared credentials, and bearer or client-credentials auth, so only QM can assert the person",
     });
+  }
+  const attestAudience = b.attestAudience ?? (attestActor ? existing?.attestAudience : undefined) ?? "personal";
+  if (attestAudience !== "personal" && attestAudience !== "any") {
+    return sendJson(ctx.res, 400, { error: "bad_request", message: "attestAudience must be personal or any" });
+  }
+  if (attestAudience === "any" && !attestActor) {
+    return sendJson(ctx.res, 400, { error: "bad_request", message: "attestAudience any requires attestActor" });
   }
   const credentialHost = b.credentialHost ?? inherited?.credentialHost ?? (oauthUser ? parsed.hostname : undefined);
   if (
@@ -177,13 +189,12 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     const issuer = oauthIssuer ?? reuse?.oauthIssuer;
     const scopes = parseScopes(b.oauthScopes) ?? reuse?.oauthScopes;
     if (clientId && !oauthIssuer) {
-      let discovered: DiscoveredOAuth | undefined;
       let oauthAuthorizeUrl = authorizeUrl;
       let oauthTokenUrl = tokenUrl;
       if (!oauthAuthorizeUrl || !oauthTokenUrl) {
-        discovered = await discoverOAuth(parsed);
-        oauthAuthorizeUrl ??= discovered.authorize;
-        oauthTokenUrl ??= discovered.token;
+        await discover();
+        oauthAuthorizeUrl ??= discovered?.authorize;
+        oauthTokenUrl ??= discovered?.token;
       }
       if (!oauthAuthorizeUrl || !oauthTokenUrl) {
         return sendJson(ctx.res, 400, {
@@ -246,7 +257,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     ...(approval === "annotations" ? {} : { approval }),
     ...(catalog ? { catalog } : {}),
     ...(attestActor ? { attestActor } : {}),
-    readOnly: b.readOnly !== false,
+    ...(attestAudience === "any" ? { attestAudience } : {}),
+    readOnly: (b.readOnly ?? existing?.readOnly) === true,
     enabled: b.enabled !== false,
     updatedAt: Date.now(),
     updatedBy: authorized.id,

@@ -1,12 +1,21 @@
 import { externalSlackRequestAllowed } from "../resolution/external-slack.ts";
-import { requestedRuntimeError, userRuntimeConfigBody, validateWebTurnModelOptions } from "./runtime-config.ts";
+import { createPersonNames } from "../identity/person-names.ts";
+import { turnModelRefusal } from "./runtime-config.ts";
 import type { Run } from "../runs/run-store.ts";
-import { isSubagentThreadRef, sessionTreeRuns, stopSessionTree } from "../sessions/session-syscalls.ts";
+import {
+  USER_STOP,
+  USER_STOP_ALL,
+  isSubagentThreadRef,
+  sessionTreeRuns,
+  stopSessionRuns,
+  stopSessionTree,
+} from "../sessions/session-syscalls.ts";
 import { isUserItem } from "../sessions/items.ts";
 import type { Conversation, Principal, Session, TurnOrigin, TurnRequest, TurnResult } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import { ambientActor, parseScopeId, scopeId } from "../types.ts";
 import { isProjectGroupRef, projectGroupRef } from "../projects/project-store.ts";
+import { conversationScope } from "../resolution/resolution-service.ts";
 import { conversationWriteAccess } from "./conversation-write-access.ts";
 import {
   liveTurnOf,
@@ -18,31 +27,15 @@ import {
 } from "../wake/route-incoming.ts";
 import type { OrchestratorInput } from "../core/orchestrator.ts";
 import { replayableRequest } from "../core/orchestrator/turn-helpers.ts";
-import {
-  RETIRED_ORIGIN_KEYS,
-  desktopClientForTurn,
-  isPersonAuthored,
-  isSessionTurn,
-  spokenByPerson,
-} from "../core/turn-origin.ts";
-import { conversationScope } from "../resolution/resolution-service.ts";
+import { desktopClientForTurn, isPersonAuthored, isSessionTurn, spokenByPerson } from "../core/turn-origin.ts";
 import { isTerminal, leaseLapsed } from "../runs/run-store.ts";
 import type { SessionStateEvent } from "../runs/session-state-bus.ts";
 import { turnRuntimePurpose } from "../core/turn-options.ts";
 import { turnModelOptions } from "../agent/runtime-choice.ts";
 import { samePerson } from "../directory/person.ts";
-import {
-  defaultModel,
-  modelServiceable,
-  modelOfferedInWebui,
-  modelUnavailableReason,
-  resolveModel,
-} from "../model/pi-models.ts";
-import { selectableCatalog, selectableModelCatalog } from "../model/model-catalog.ts";
-import { resolveRuntimeChoice } from "../agent/runtime-choice.ts";
-import { swallow, swallowAs } from "../util/errors.ts";
+import { swallowAs } from "../util/errors.ts";
+import { APPROVAL_DECISION_SIGNAL_TEXT, executesOnApprove } from "../core/orchestrator/approvals.ts";
 import { sleep } from "../util/async.ts";
-import { GENERIC_FAILURE_CLAUSE } from "../../plugins/chassis/src/failure-copy.ts";
 
 import type { App, AppDeps } from "./app-types.ts";
 import { STALE_LEASE_GRACE_MS } from "./app-types.ts";
@@ -50,8 +43,6 @@ import { STALE_LEASE_GRACE_MS } from "./app-types.ts";
 const PARTICIPANT_REHYDRATE_TIMEOUT_MS = 5_000;
 import type { AppHelpers } from "./app-helpers.ts";
 import type { AmbientHelpers } from "./app-ambient.ts";
-
-const USER_STOP = "by user";
 
 const freshSteerTs = () => `${Date.now()}.${crypto.randomUUID().slice(0, 8)}`;
 
@@ -76,6 +67,7 @@ export function createTurnMethods(
   | "editQueuedRun"
   | "signalRun"
   | "replayOrphanedRunSignals"
+  | "steerRun"
 > {
   const {
     withAdminLink,
@@ -127,20 +119,33 @@ export function createTurnMethods(
       live.push({ turn: { kind: "descendants", actorIds: descendants.map((run) => run.request.actor.id) } });
     return live;
   }
-  async function stopThreadTree(threadRef: string, run?: Run): Promise<boolean> {
+  async function stopThread(
+    threadRef: string,
+    run: Run | undefined,
+    tree: boolean,
+    botRunsOnly = false,
+  ): Promise<boolean> {
     if (!deps.signals) return false;
-    const signals = deps.signals;
+    const stopDeps = { sessions: deps.sessions, runs: deps.runs, signals: deps.signals };
+    const scope = tree ? undefined : "session";
+    const reason = tree ? USER_STOP_ALL : USER_STOP;
     const stop = async () => {
       const session = await deps.sessions.getByThread(threadRef);
-      if (session) return stopSessionTree({ sessions: deps.sessions, runs: deps.runs, signals }, session, USER_STOP);
-      if (!run) return false;
-      await signals.send(run.id, { kind: "abort", reason: USER_STOP });
+      if (session && tree) {
+        const stopped = await stopSessionTree(stopDeps, session, reason, botRunsOnly);
+        await deps.settleTreeWakes?.(session, botRunsOnly);
+        return stopped;
+      }
+      if (session) return (await stopSessionRuns(stopDeps, session, { reason, scope, botRunsOnly })).length > 0;
+      if (!run || run.status === "done" || run.status === "failed" || (botRunsOnly && !run.request.botActor))
+        return false;
+      await stopDeps.signals.send(run.id, { kind: "abort", reason, ...(scope ? { scope } : {}) });
       if (run.status === "pending") await deps.runs.withdraw(run.id);
       return true;
     };
     return deps.advisoryLock.withLock("session-tree-admission", stop);
   }
-  const stopRunTree = (run: Run) => stopThreadTree(run.sessionId, run);
+  const stopRun = (run: Run, tree: boolean, botRunsOnly = false) => stopThread(run.sessionId, run, tree, botRunsOnly);
   // A Slack channel linked as a project's home: new threads (and threads that already live in the
   // project) run in the project's group scope. Threads that started in the channel stay there, and
   // automations owned by the channel itself (not the ambient worker) keep the channel scope.
@@ -166,7 +171,12 @@ export function createTurnMethods(
         };
       await deps.refreshModels?.();
       await deps.identity.refresh();
-      const actor: Principal = deps.identity.resolve(req.actor);
+      const personNames = createPersonNames({ users: deps.users });
+      const withStoredNames = async (people: Principal[]): Promise<Principal[]> => {
+        const names = await personNames.storedNames(people.filter((p) => !p.displayName?.trim()).map((p) => p.id));
+        return people.map((p) => (names.has(p.id) ? { ...p, displayName: names.get(p.id)! } : p));
+      };
+      const [actor] = (await withStoredNames([deps.identity.resolve(req.actor)])) as [Principal];
       if (!deps.identity.isInternal(actor)) {
         return {
           status: "refused",
@@ -201,21 +211,51 @@ export function createTurnMethods(
         sessionParticipantIds = [actor.id];
       }
 
-      const orgRuntimeScope = scopeId("org", orgIdOf());
-      const [storedOrgRuntime, storedTurnRuntime] = await Promise.all([
-        deps.config.getRuntimeSelectionDurable(orgRuntimeScope),
-        turnScope === orgRuntimeScope ? null : deps.config.getRuntimeSelectionDurable(turnScope),
-      ]);
-      const needsOpenRouterCatalog = [storedOrgRuntime?.modelId, storedTurnRuntime?.modelId].some(
-        (modelId) => modelId && !resolveModel(modelId),
-      );
-      if (needsOpenRouterCatalog && deps.modelCredentials && (await deps.modelCredentials.availability()).openrouter) {
-        await selectableModelCatalog(deps.modelCredentialFetch);
-      }
-
       async function withCurrentProjectRoster<T>(fn: () => Promise<T>): Promise<T | null> {
         if (!project || !deps.projects) return fn();
         return (await deps.projects.withVersion(project.ref, project.version, fn)) ?? null;
+      }
+
+      async function routeApprovalIntoLiveRun(
+        request: TurnRequest,
+        decision: NonNullable<TurnRequest["approval"]>,
+        actorId: string,
+        threadRef: string,
+      ): Promise<TurnResult | null> {
+        const [record, session, live] = await Promise.all([
+          deps.approvals?.get(decision.requestId),
+          deps.sessions.getByThread(threadRef),
+          deps.runs.activeForThread(threadRef),
+        ]);
+        if (!record?.call || !session || (decision.approved && (decision.scope ?? "once") !== "once")) return null;
+        if (record.sessionId !== session.id || (await approvalResumable(session, actorId, record)) !== "ok")
+          return null;
+        if (!live || live.status !== "running" || leaseLapsed(live, Date.now())) return null;
+        if (
+          !samePerson(live.request.actor.id, actorId) ||
+          isSessionTurn(live.request) ||
+          !(isPersonAuthored(live.request.origin.kind) || spokenByPerson(live.request.origin))
+        )
+          return null;
+        const dedupeKey = `approval:${decision.requestId}:${record.createdAt ?? 0}:${decision.approved}:${live.id}`;
+        const routedRunId = await withCurrentProjectRoster(async () => {
+          await deps.signals!.send(live.id, {
+            kind: "steer",
+            text: APPROVAL_DECISION_SIGNAL_TEXT,
+            ts: dedupeKey,
+            request: { ...request, approval: decision },
+            dedupeKey,
+          });
+          return live.id;
+        });
+        if (!routedRunId)
+          return { status: "refused", reason: "project membership changed; retry from the current project" };
+        const after = await deps.runs.get(live.id);
+        if (after && !isTerminal(after.status)) return { status: "queued", runId: live.id, steered: true };
+        const own = (await replayOrphanedRunSignals(live.id)).find((d) => d.signal.dedupeKey === dedupeKey);
+        return own?.replayRunId
+          ? { status: "queued", runId: own.replayRunId }
+          : { status: "queued", runId: live.id, steered: true };
       }
 
       const approvedRequest = req.approval ? (await deps.approvals?.get(req.approval.requestId))?.request : undefined;
@@ -226,15 +266,6 @@ export function createTurnMethods(
       let privateRequest = req.privateSessionMessage ? req : undefined;
       if (approvedRequest?.privateSessionMessage) privateRequest = approvedRequest;
       const storedApproval = privateRequest && privateRequest === approvedRequest ? privateRequest : undefined;
-      if (
-        (!req.origin && RETIRED_ORIGIN_KEYS.some((key) => key in req)) ||
-        (storedApproval && !storedApproval.origin)
-      ) {
-        console.warn(
-          `[turn] refused a request with retired origin fields and no origin thread=${req.conversation.threadRef}${storedApproval ? ` approval=${req.approval?.requestId}` : ""}${replay ? ` signal=${replay.signalDedupKey}` : ""}`,
-        );
-        return { status: "refused", reason: "turn request carries retired origin fields but no origin" };
-      }
       const origin: TurnOrigin = storedApproval?.origin ?? req.origin ?? { kind: "direct" };
       const sessionTurn =
         (req.spawned && isSessionTurn(req)) ||
@@ -250,106 +281,28 @@ export function createTurnMethods(
       const individualAuth = modelAccount !== "company";
       const automated = req.origin?.kind === "automation";
       const runtimePurpose = turnRuntimePurpose(
-        { surface: req.surface, triggered: automated },
+        { surface: req.surface, triggered: automated, infrequentCron: req.infrequentCron },
         isSubagentThreadRef(req.conversation.threadRef),
       );
-      if (automated && req.model) {
-        const error = await requestedRuntimeError(
-          { deps },
-          turnScope,
-          {
-            modelId: req.model,
-            ...(req.thinkingLevel ? { effortLevel: req.thinkingLevel } : {}),
-            ...(typeof req.fastMode === "boolean" ? { fastMode: req.fastMode } : {}),
-          },
-          runtimePurpose,
-        );
-        if (error) return { status: "refused", reason: error };
-      }
-      let requestedModel = req.model;
-      if (req.surface === "web") {
-        const org = scopeId("org", orgIdOf());
-        const targetScope = turnScope;
-        const runtimeFallback = deps.runtimeFallback ?? { modelId: defaultModel() };
-        if (individualAuth && req.model) {
-          const available = await userRuntimeConfigBody({ deps }, targetScope, actor.id);
-          const model = req.model;
-          if (!available.models.includes(model))
-            return { status: "refused", reason: "Your connected AI account cannot serve this model." };
-          const invalidModelOption = validateWebTurnModelOptions({ ...req, model }, available.models);
-          if (invalidModelOption) return { status: "refused", reason: invalidModelOption };
-          requestedModel = model;
-        }
-        if (!individualAuth) {
-          const configuredKeys = deps.providerKeys ??
-            deps.modelProviders ?? { anthropic: false, openai: false, openrouter: false };
-          const managedKeys = deps.modelCredentials ? await deps.modelCredentials.availability() : configuredKeys;
-          let orgRuntime;
-          let runtime;
-          try {
-            const orgModel =
-              storedOrgRuntime?.modelId ?? (await deps.config.getBaseModelOwnDurable(org)) ?? runtimeFallback.modelId;
-            orgRuntime = modelUnavailableReason(orgModel)
-              ? { modelId: orgModel }
-              : await resolveRuntimeChoice(deps.config, org, org, runtimeFallback);
-            runtime = await resolveRuntimeChoice(
-              deps.config,
-              org,
-              targetScope,
-              runtimeFallback,
-              {
-                ...(req.model ? { modelId: req.model } : {}),
-                ...(req.thinkingLevel ? { effortLevel: req.thinkingLevel } : {}),
-                ...(typeof req.fastMode === "boolean" ? { fastMode: req.fastMode } : {}),
-              },
-              undefined,
-              runtimePurpose,
-            );
-          } catch (error) {
-            swallow("turn: runtime resolution", error);
-            return { status: "refused", reason: `I couldn't set up that runtime choice — ${GENERIC_FAILURE_CLAUSE}` };
-          }
-          let providers = deps.modelProviders;
-          if (deps.modelCredentials) {
-            providers = managedKeys;
-          } else if (deps.providerKeys) {
-            providers = configuredKeys;
-          }
-          if (providers && !modelServiceable(runtime.modelId, providers)) {
-            return {
-              status: "refused",
-              reason: "that model isn't available on this deployment (its provider isn't configured)",
-            };
-          }
-          const configuredWebuiModels = await deps.config.getWebuiModelsDurable(org);
-          let enabledWebuiModels: string[] | null = null;
-          if (configuredWebuiModels != null) {
-            enabledWebuiModels = configuredWebuiModels.length
-              ? [...new Set([...configuredWebuiModels, orgRuntime.modelId])]
-              : [];
-          } else if (providers?.openrouter) {
-            enabledWebuiModels = [
-              ...new Set([
-                ...selectableCatalog(await selectableModelCatalog(deps.modelCredentialFetch))
-                  .filter((model) => modelOfferedInWebui(model.id))
-                  .map((model) => model.id),
-                orgRuntime.modelId,
-              ]),
-            ];
-          }
-          const invalidModelOption = validateWebTurnModelOptions(req, enabledWebuiModels, providers);
-          if (invalidModelOption) return { status: "refused", reason: invalidModelOption };
-        }
-      }
+      const modelRefusal = await turnModelRefusal(
+        deps,
+        { ...req, conversation: scopeConversation },
+        actor.id,
+        individualAuth,
+        runtimePurpose,
+      );
+      if (modelRefusal) return { status: "refused", reason: modelRefusal };
 
       const rawAudience = req.conversation.audience ?? [req.actor];
       const audience: Principal[] =
         project?.audience ??
-        rawAudience.map((a) => {
-          const p = deps.identity.classify(a.externalId, a.isExternalGuest);
-          if (p.id === actor.id) return actor;
-          return a.displayName ? { ...p, displayName: a.displayName } : p;
-        });
+        (await withStoredNames(
+          rawAudience.map((a) => {
+            const p = deps.identity.classify(a.externalId, a.isExternalGuest);
+            if (p.id === actor.id) return actor;
+            return a.displayName ? { ...p, displayName: a.displayName } : p;
+          }),
+        ));
       if (!audience.some((p) => p.id === actor.id)) audience.push(actor);
 
       const publishMembers =
@@ -382,6 +335,8 @@ export function createTurnMethods(
           ? { delegatingRunId: approvedRequest.delegatingRunId }
           : {}),
         ...(req.deliveryTarget ? { deliveryTarget: req.deliveryTarget } : {}),
+        ...(req.deliveryWebhook ? { deliveryWebhook: req.deliveryWebhook } : {}),
+        ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
         ...(req.deliveryCandidates?.length ? { deliveryCandidates: req.deliveryCandidates } : {}),
         actor,
         conversation,
@@ -390,9 +345,6 @@ export function createTurnMethods(
         text: req.text,
         ...(req.gatewayContext ? { gatewayContext: req.gatewayContext } : {}),
         ...(req.proactiveOpener ? { proactiveOpener: true } : {}),
-        ...(req.analyticsSuppressed || (sameApprovedMessage && approvedRequest?.analyticsSuppressed)
-          ? { analyticsSuppressed: true }
-          : {}),
         ...(req.conversationHeader ? { conversationHeader: req.conversationHeader } : {}),
         ...(req.priorTurns?.length ? { priorTurns: req.priorTurns } : {}),
         ...(req.overheard?.length ? { overheard: req.overheard } : {}),
@@ -400,7 +352,7 @@ export function createTurnMethods(
         ...(req.detectOpener ? { detectOpener: req.detectOpener } : {}),
         ...(req.attachments?.length ? { attachments: req.attachments } : {}),
         ...(req.inboundNotes?.length ? { inboundNotes: req.inboundNotes } : {}),
-        ...((!individualAuth || req.surface === "web") && requestedModel ? { model: requestedModel } : {}),
+        ...((!individualAuth || req.surface === "web") && req.model ? { model: req.model } : {}),
         ...turnModelOptions({ ...req, triggered: automated }),
         ...(req.readOnly ? { readOnly: true } : {}),
         ...(privateRequest
@@ -411,11 +363,18 @@ export function createTurnMethods(
             }
           : {}),
         ...(req.skipMemory ? { skipMemory: true } : {}),
+        ...(req.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
         ...(req.unattendedGrants?.length ? { unattendedGrants: req.unattendedGrants } : {}),
+        ...(req.cronScript && origin.kind === "automation" ? { cronScript: req.cronScript } : {}),
+        ...(req.infrequentCron && origin.kind === "automation" ? { infrequentCron: true } : {}),
+        ...(req.personaId && origin.kind === "automation" && req.surface === "cron"
+          ? { personaId: req.personaId }
+          : {}),
         ...(req.botActor ? { botActor: true } : {}),
         ...(req.surfaceTools ? { surfaceTools: true } : {}),
         ...(req.clientTools?.length ? { clientTools: req.clientTools } : {}),
         desktopClientId: desktopClientForTurn({ ...req, origin }),
+        ...(req.clientSurface ? { clientSurface: req.clientSurface } : {}),
         ...(req.envelopeWrapped ? { envelopeWrapped: true } : {}),
         ...(typeof req.displayText === "string" && req.displayText ? { displayText: req.displayText } : {}),
         ...(req.addressed || origin.kind === "human" ? { addressed: true } : {}),
@@ -432,7 +391,7 @@ export function createTurnMethods(
           deps.sessions.getByThread(conversation.threadRef),
         ]);
         if (!approvalSession || (await approvalResumable(approvalSession, actor.id, approval)) !== "ok") {
-          return { status: "refused", reason: "approval isn't visible in your project tenure" };
+          return { status: "refused", reason: "approval isn't visible to you in this project" };
         }
       }
       const sealedByApproval = async (): Promise<TurnResult | undefined> => {
@@ -462,6 +421,11 @@ export function createTurnMethods(
         return undefined;
       };
       let request = input;
+
+      if (req.approval && deps.signals && !isSubagentThreadRef(conversation.threadRef)) {
+        const routed = await routeApprovalIntoLiveRun(req, req.approval, actor.id, conversation.threadRef);
+        if (routed) return routed;
+      }
 
       const redeliveryKey = req.approval ? undefined : req.redeliveryKey;
       if (redeliveryKey && deps.signals) {
@@ -500,6 +464,7 @@ export function createTurnMethods(
         modelAccount,
         ...(dedupKey ? { dedupKey } : {}),
         routed: Boolean(req.approval || req.spawned || replay),
+        ...(req.botActor ? { bot: true } : {}),
       };
       if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming)) {
         const ambientRef =
@@ -508,7 +473,7 @@ export function createTurnMethods(
             : undefined;
         const candidates = await liveTurnsFor(conversation.threadRef, ambientRef, stopsLiveWork(incoming, true));
         if (redeliveryKey && candidates.some(({ run }) => run?.dedupKey === redeliveryKey)) return { status: "silent" };
-        const prefs = { midTurn: req.midTurn ?? "steer" } as const;
+        const prefs = req.midTurn ? { midTurn: req.midTurn } : {};
         const routes = candidates.map((candidate) => ({
           ...candidate,
           route: routeIncoming(incoming, candidate.turn, prefs),
@@ -518,14 +483,18 @@ export function createTurnMethods(
         if (route.kind === "abort") {
           const stopped = await withCurrentProjectRoster(async () => {
             const own = candidates.find(({ run }) => run?.sessionId === conversation.threadRef)?.run;
-            let any = await stopThreadTree(conversation.threadRef, own);
+            let any = await stopThread(conversation.threadRef, own, true, incoming.bot);
             for (const { run } of routes.filter((r) => r.route.kind === "abort"))
-              if (run && run.sessionId !== conversation.threadRef) any = (await stopRunTree(run)) || any;
+              if (run && run.sessionId !== conversation.threadRef)
+                any = (await stopRun(run, true, incoming.bot)) || any;
             return any;
           });
           if (stopped === null)
             return { status: "refused", reason: "project membership changed; retry from the current project" };
-          if (!stopped) console.error(`[turn] stop in ${conversation.threadRef} found no live work to stop`);
+          if (!stopped)
+            console.error(
+              `[turn] stop in ${conversation.threadRef} found no live ${incoming.bot ? "bot " : ""}work to stop`,
+            );
           return { status: "silent", steered: true, stopped };
         }
         if (route.kind === "drop") return { status: "refused", reason: "empty message" };
@@ -589,10 +558,13 @@ export function createTurnMethods(
       const { run, deduped } = enqueued;
       if (deduped && redeliveryKey && run.dedupKey === redeliveryKey) return { status: "silent" };
       if (spineRouted && !deduped) markTriggerHandled(input as OrchestratorInput);
-      if (spineRouted) deps.engaged?.engage(conversation.threadRef);
-      if (deduped && run.result && isTerminal(run.status)) return withAdminLink(run.result);
-      if (req.async) return { status: "queued", runId: run.id };
-      return awaitRun(run.id);
+      if (spineRouted) deps.engaged?.engage({ tenantId: run.tenantId, threadRef: conversation.threadRef });
+      const terminalResult = deduped && isTerminal(run.status) ? run.result : null;
+      if (req.async && !terminalResult) return { status: "queued", runId: run.id };
+      const result = terminalResult ? await withAdminLink(terminalResult) : await awaitRun(run.id);
+      return req.origin?.kind === "automation" && req.origin.destination?.type === "webhook"
+        ? { ...result, runId: run.id }
+        : result;
     },
 
     subscribeSessionStates(cb, opts) {
@@ -616,7 +588,7 @@ export function createTurnMethods(
       };
       const onResync = opts?.onResync;
       return deps.sessionStateBus.subscribe(
-        (event) => queue(async () => cb(await rehydrate(event))),
+        ({ tenantId: _tenant, ...event }) => queue(async () => cb(await rehydrate(event))),
         onResync ? { onResync: () => queue(onResync) } : undefined,
       );
     },
@@ -632,7 +604,8 @@ export function createTurnMethods(
         const session = await deps.sessions.get(record.sessionId);
         if (!session || !(await approvalVisibleToViewer(session, viewer, record))) return null;
       }
-      return { requestId, ...record };
+      const { call: _call, ...view } = record;
+      return { requestId, ...view, ...executesOnApprove(record) };
     },
 
     async listSessionApprovals(sessionId, viewer) {
@@ -646,12 +619,9 @@ export function createTurnMethods(
 
     subscribeRun(runId, listener, onResync) {
       return (
-        deps.runStreamEvents?.subscribe(
-          (event) => {
-            if (event.runId === runId) listener(event);
-          },
-          { onResync },
-        ) ?? (() => {})
+        deps.runStreamEvents?.subscribe((event) => (event.runId === runId ? listener(event) : undefined), {
+          onResync,
+        }) ?? (() => {})
       );
     },
 
@@ -788,11 +758,11 @@ export function createTurnMethods(
         ? `queued-steer:${run.request.conversation.threadRef}:${signal.queuedRunId}`
         : undefined;
       if (queuedKey && (await deps.signals.runForDedupeKey(queuedKey))) return { accepted: true };
+      if (signal.kind === "abort" && (signal.tree || !isTerminal(run.status)))
+        return (await stopRun(run, signal.tree === true))
+          ? { accepted: true }
+          : { accepted: false, reason: "terminal" };
       if (isTerminal(run.status)) return { accepted: false, reason: "terminal" };
-      if (signal.kind === "abort") {
-        const accepted = await stopRunTree(run);
-        return accepted ? { accepted: true } : { accepted: false, reason: "terminal" };
-      }
       if (signal.kind === "client_result") {
         if (viewer && !samePerson(run.request.actor.id, viewer)) return { accepted: false, reason: "not_found" };
         if (!run.request.clientTools?.length && !run.request.desktopClientId)
@@ -844,7 +814,7 @@ export function createTurnMethods(
       );
       if (route.kind === "abort") {
         if (signal.queuedRunId) await deps.runs.withdraw(signal.queuedRunId);
-        return (await stopRunTree(run)) ? { accepted: true } : { accepted: false, reason: "terminal" };
+        return (await stopRun(run, true)) ? { accepted: true } : { accepted: false, reason: "terminal" };
       }
       if (route.kind === "drop") return { accepted: false, reason: "text_required" };
       if (route.kind === "turn") {
@@ -882,6 +852,10 @@ export function createTurnMethods(
 
     replayOrphanedRunSignals(runId) {
       return replayOrphanedRunSignals(runId).then(() => undefined);
+    },
+
+    steerRun(run, signal) {
+      return steerRun(run, signal);
     },
   };
   return methods;
