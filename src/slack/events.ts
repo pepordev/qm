@@ -221,15 +221,23 @@ export function registerSlackEvents(
       }
       const ownMessage = (event: { user?: string; bot_id?: string }): boolean =>
         Boolean((ids.botUserId && event.user === ids.botUserId) || (ids.ownBotId && event.bot_id === ids.ownBotId));
+      const subject = m.message ?? m.previous_message ?? m;
+      // Store-only: another bot's post (integration, incoming webhook, bot user) in a room the
+      // sender gate would reject. It is mirrored as senderGated context, never dispatches a turn
+      // directly, and the ambient judge acts on it only when the channel's bot ledger names it.
+      let storeOnly = false;
       if (
         !(await actorAllowed(
           client,
-          ownMessage(m.message ?? m.previous_message ?? m)
-            ? ids.botUserId
-            : (m.user ?? m.message?.user ?? m.previous_message?.user),
+          ownMessage(subject) ? ids.botUserId : (m.user ?? m.message?.user ?? m.previous_message?.user),
         ))
       ) {
-        if (m.channel_type === "im" && shouldProcessMessage(m, ids.botUserId, ids.ownBotId)) {
+        if (
+          (m.channel_type === "channel" || m.channel_type === "group" || m.channel_type === "mpim") &&
+          Boolean(subject.bot_id || (m.message ?? m).subtype === "bot_message")
+        ) {
+          storeOnly = true;
+        } else if (m.channel_type === "im" && shouldProcessMessage(m, ids.botUserId, ids.ownBotId)) {
           await denyDirectApproach(client, {
             channel: m.channel,
             userId: m.user,
@@ -238,7 +246,7 @@ export function registerSlackEvents(
             isBot: Boolean(m.bot_id || m.subtype === "bot_message"),
           });
         }
-        return;
+        if (!storeOnly) return;
       }
       if (m.subtype === "message_changed" && m.message) {
         const textChanged = m.previous_message?.text === undefined || m.previous_message.text !== m.message.text;
@@ -249,6 +257,7 @@ export function registerSlackEvents(
             ...(!shouldProcessMessage(m.message, "", "") ? { handled: true } : {}),
             ...(editedAt > 0 ? { editedAt: Math.round(editedAt * 1000) } : {}),
             ...(m.channel_type === "im" ? { kind: "dm" as const } : {}),
+            ...(storeOnly ? { senderGated: true } : {}),
           });
         return;
       }
@@ -275,6 +284,7 @@ export function registerSlackEvents(
         await mirrorMessageEvent(m, client, {
           handled: true,
           ...(m.channel_type === "im" ? { kind: "dm" } : {}),
+          ...(storeOnly ? { senderGated: true } : {}),
         });
         return;
       }
@@ -317,9 +327,17 @@ export function registerSlackEvents(
         const isMention = mentionsBot(m.text ?? "", ids.botUserId);
         const threadTs = m.thread_ts;
         const willDispatch = Boolean(
-          threadReply && !isMention && threadTs && (await botHasStakeInThread(client, m.channel, threadTs, m.ts)),
+          !storeOnly &&
+          threadReply &&
+          !isMention &&
+          threadTs &&
+          (await botHasStakeInThread(client, m.channel, threadTs, m.ts)),
         );
-        await mirrorMessageEvent(m, client, willDispatch ? { handled: true } : {});
+        await mirrorMessageEvent(m, client, {
+          ...(willDispatch ? { handled: true } : {}),
+          ...(storeOnly ? { senderGated: true } : {}),
+        });
+        if (storeOnly) return;
         if (!threadReply) return;
         if (isMention) return;
         if (!willDispatch) {

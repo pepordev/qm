@@ -23,6 +23,8 @@ export interface CachedMessage extends SurfaceKey {
   deleted?: boolean;
   deletedAt?: number;
   handled?: boolean;
+  /** Bot post the Slack sender gate rejected: stored as context, acted on only via an explicit bot-ledger entry. */
+  senderGated?: boolean;
   createdAt: number;
 }
 
@@ -61,6 +63,8 @@ export interface IngestEvent extends SurfaceKey {
   editedAt?: number;
   deleted?: boolean;
   handled?: boolean;
+  /** Bot post the Slack sender gate rejected: stored as context, acted on only via an explicit bot-ledger entry. */
+  senderGated?: boolean;
   createdAt?: number;
   files?: Array<{ fileId: string; name?: string; title?: string; size?: number; mimetype?: string }>;
   members?: string[];

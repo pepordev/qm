@@ -65,6 +65,8 @@ export function createAmbientHelpers(deps: AppDeps, app: App, h: AppHelpers) {
     const delta = rawDelta
       .filter((m) => !m.handled)
       .filter((m) => botModeOf(m) !== "ignore")
+      // A bot the Slack sender gate rejected is context only unless this channel's ledger names it.
+      .filter((m) => !m.senderGated || botModeOf(m) !== undefined)
       .map((m) => (botModeOf(m) === "user" ? { ...m, bot: false } : m));
     const rawLatestTs = rawDelta.reduce((max, m) => (m.ts > max ? m.ts : max), after ?? "");
     const advanceCursor = async (): Promise<void> => {

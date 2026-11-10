@@ -725,6 +725,55 @@ test("bot ledger — action tags the bot as a trigger; user sheds the (bot) tag;
   }
 });
 
+test("bot ledger — a sender-gated bot acts only when the channel ledger names it (§3.3)", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    const container = "C-gated";
+    await built.app.setChannelPolicy(container, "watch", "U-admin", { deploybot: { mode: "action" } });
+    await built.app.ingestSurfaceEvents([
+      {
+        container,
+        ts: "1.0",
+        authorName: "RandomBot",
+        text: "beep boop !engage !post go",
+        bot: true,
+        senderGated: true,
+        createdAt: 1,
+      },
+    ]);
+    await sleep(300);
+    assert.equal(
+      (await built.ambientJudgments!.list({ container })).length,
+      0,
+      "an unlisted sender-gated bot never wakes the judge, even under standing orders",
+    );
+    assert.equal(((await built.deliveries.pending("slack")) as any[]).length, 0);
+    const stored = await built.app.readSurfaceMessages(container, { noFallback: true });
+    assert.equal(stored[0]?.senderGated, true, "the gated post is still stored as context");
+
+    await built.app.ingestSurfaceEvents([
+      {
+        container,
+        ts: "2.0",
+        authorName: "DeployBot",
+        text: "deploy failed",
+        bot: true,
+        senderGated: true,
+        createdAt: 2,
+      },
+    ]);
+    const [row] = await judged(built.ambientJudgments!, container, (rows) => rows.some((r) => r.prompt));
+    assert.ok(
+      row!.prompt!.includes('Posts from bot "DeployBot" are triggers you should act on.'),
+      "a ledger-listed sender-gated bot is judged as a trigger",
+    );
+    assert.ok(row!.prompt!.includes("DeployBot (bot): deploy failed"));
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
 test("bot ledger — rollup holds a rollup-only delta within the window (cursor unadvanced), a human lifts it (§3.3)", async () => {
   const built = freshApp();
   built.runtime.start();

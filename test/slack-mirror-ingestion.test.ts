@@ -28,6 +28,7 @@ function fixture(
     external?: boolean;
     directory?: any;
     stake?: TurnHandler["botHasStakeInThread"];
+    allowActor?: (actor: any) => boolean;
   } = {},
 ) {
   const events: any[] = [];
@@ -80,6 +81,7 @@ function fixture(
     mirror,
     directory,
     deduper: createDeduper(),
+    ...(options.allowActor ? { allowActor: options.allowActor } : {}),
     handler: {
       dispatch: async (...args: any[]) => {
         dispatches.push(args);
@@ -786,4 +788,80 @@ test("mention, DM and thread dispatch preserve bot identity and presentation nam
     assert.equal(f.dispatches[0][1].authorName, "Report bot", path);
     assert.equal(f.dispatches[0][1].botAuthored, true, path);
   }
+});
+
+test("sender gate stores other bots' room posts for the bot ledger but never dispatches them", async () => {
+  const f = fixture({ stake: async () => true, allowActor: (actor) => actor.externalId === "UINSIDE" });
+  await f.fire({
+    type: "message",
+    subtype: "bot_message",
+    channel: "C1",
+    channel_type: "channel",
+    ts: "2",
+    bot_id: "BHOOK",
+    username: "Deploy webhook",
+    text: "deploy failed",
+  });
+  await f.fire({
+    type: "message",
+    channel: "C1",
+    channel_type: "group",
+    ts: "3",
+    thread_ts: "1",
+    user: "UBOTUSER",
+    bot_id: "BALERT",
+    bot_profile: { name: "Alert bot" },
+    text: "alert fired",
+  });
+  await f.fire({
+    type: "message",
+    subtype: "message_changed",
+    channel: "C1",
+    channel_type: "channel",
+    ts: "4",
+    message: { ts: "2", subtype: "bot_message", bot_id: "BHOOK", username: "Deploy webhook", text: "deploy fixed" },
+  });
+  await f.fire({
+    type: "message",
+    subtype: "message_deleted",
+    channel: "C1",
+    channel_type: "channel",
+    deleted_ts: "3",
+    previous_message: { bot_id: "BALERT", thread_ts: "1" },
+  });
+  assert.equal(f.dispatches.length, 0);
+  assert.deepEqual(
+    f.events.map((e) => [e.ts, e.bot, e.authorName, e.handled, e.senderGated, e.text, e.deleted]),
+    [
+      ["2", true, "Deploy webhook", undefined, true, "deploy failed", undefined],
+      ["3", true, "Alert bot", undefined, true, "alert fired", undefined],
+      ["2", true, "Deploy webhook", undefined, true, "deploy fixed", undefined],
+      ["3", undefined, undefined, undefined, undefined, undefined, true],
+    ],
+  );
+  assert.equal(f.events[1].sub, "1");
+
+  const outsider = fixture({ stake: async () => true, allowActor: (actor) => actor.externalId === "UINSIDE" });
+  for (const event of [
+    { channel: "C1", channel_type: "channel", user: "UOUTSIDE", text: "hi" },
+    { channel: "C1", channel_type: "channel", user: "UOUTSIDE", thread_ts: "1", text: "reply" },
+    { channel: "D1", channel_type: "im", subtype: "bot_message", bot_id: "BHOOK", text: "dm" },
+  ])
+    await outsider.fire({ type: "message", ts: "5", ...event });
+  assert.deepEqual(outsider.events, []);
+  assert.deepEqual(outsider.dispatches, []);
+
+  const insider = fixture({ stake: async () => true, allowActor: (actor) => actor.externalId === "UINSIDE" });
+  await insider.fire({
+    type: "message",
+    channel: "C1",
+    channel_type: "channel",
+    ts: "6",
+    thread_ts: "1",
+    user: "UINSIDE",
+    text: "follow-up",
+  });
+  assert.equal(insider.dispatches.length, 1);
+  assert.equal(insider.events[0].handled, true);
+  assert.equal(insider.events[0].senderGated, undefined);
 });

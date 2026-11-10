@@ -36,7 +36,7 @@ function keyOf(key: SurfaceKey | undefined): [string, string] {
 }
 
 const MESSAGE_COLUMNS =
-  "container, ts, sub, subtype, broadcast, bot_id, author_id, author_name, text, mentions, self, bot, mentions_self, edited_at, deleted, deleted_at, handled, created_at, surface, account";
+  "container, ts, sub, subtype, broadcast, bot_id, author_id, author_name, text, mentions, self, bot, mentions_self, edited_at, deleted, deleted_at, handled, sender_gated, created_at, surface, account";
 
 export function createPostgresSurfaceCache(
   connectionString: string,
@@ -147,6 +147,10 @@ export function createPostgresSurfaceCache(
             ON channel_files(org_id, surface, account, container, ts, file_id)`,
       ],
     },
+    {
+      id: "surface-cache/store/0010",
+      statements: [`ALTER TABLE channel_messages ADD COLUMN IF NOT EXISTS sender_gated BOOLEAN NOT NULL DEFAULT FALSE`],
+    },
   ]);
 
   const liveFallback = opts.liveFallback;
@@ -173,6 +177,7 @@ export function createPostgresSurfaceCache(
       ...(r.deleted ? { deleted: true } : {}),
       ...(r.deleted_at != null ? { deletedAt: Number(r.deleted_at) } : {}),
       ...(r.handled ? { handled: true } : {}),
+      ...(r.sender_gated ? { senderGated: true } : {}),
       ...(Array.isArray(r.files) && r.files.length ? { files: r.files as CachedMessage["files"] } : {}),
       createdAt: Number(r.created_at),
     };
@@ -189,8 +194,8 @@ export function createPostgresSurfaceCache(
           if (!e.container || !e.ts) continue;
           const [surface, account] = keyOf(e);
           const res = await client.query(
-            `INSERT INTO channel_messages(org_id, container, ts, sub, author_id, author_name, text, mentions, self, bot, mentions_self, edited_at, deleted, handled, created_at, deleted_at, broadcast, subtype, bot_id, raw, surface, account)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($18::boolean, FALSE),$19,$20,$21::jsonb,$22,$23)
+            `INSERT INTO channel_messages(org_id, container, ts, sub, author_id, author_name, text, mentions, self, bot, mentions_self, edited_at, deleted, handled, created_at, deleted_at, broadcast, subtype, bot_id, raw, surface, account, sender_gated)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($18::boolean, FALSE),$19,$20,$21::jsonb,$22,$23,$24)
              ON CONFLICT (org_id, surface, account, container, ts) DO UPDATE SET
                sub = CASE WHEN EXCLUDED.deleted OR channel_messages.deleted OR COALESCE(EXCLUDED.edited_at, 0) < COALESCE(channel_messages.edited_at, 0) OR NOT $17 THEN channel_messages.sub ELSE EXCLUDED.sub END,
                subtype = CASE WHEN EXCLUDED.deleted OR channel_messages.deleted OR COALESCE(EXCLUDED.edited_at, 0) < COALESCE(channel_messages.edited_at, 0) THEN channel_messages.subtype ELSE COALESCE(EXCLUDED.subtype, channel_messages.subtype) END,
@@ -207,7 +212,8 @@ export function createPostgresSurfaceCache(
                edited_at = CASE WHEN channel_messages.deleted OR EXCLUDED.deleted THEN channel_messages.edited_at ELSE GREATEST(COALESCE(EXCLUDED.edited_at, 0), COALESCE(channel_messages.edited_at, 0)) END,
                deleted = channel_messages.deleted OR EXCLUDED.deleted,
                deleted_at = COALESCE(channel_messages.deleted_at, EXCLUDED.deleted_at),
-               handled = channel_messages.handled OR EXCLUDED.handled
+               handled = channel_messages.handled OR EXCLUDED.handled,
+               sender_gated = channel_messages.sender_gated OR EXCLUDED.sender_gated
              WHERE EXCLUDED.deleted
                 OR COALESCE(EXCLUDED.edited_at, 0) >= COALESCE(channel_messages.edited_at, 0)
                 OR EXCLUDED.handled
@@ -236,6 +242,7 @@ export function createPostgresSurfaceCache(
               e.raw ? JSON.stringify(e.raw) : null,
               surface,
               account,
+              e.senderGated ?? false,
             ],
           );
           upserted += res.rowCount ?? 0;
