@@ -200,7 +200,7 @@ test("a project with a home channel reads and writes the channel's policy, which
   await store.set("C-HOME", "", { setBy: "owner", bots: { "adp-upgrade-ci": { mode: "user" } } });
   const homeChannels = { "web-project-p1": "C-HOME" };
   const read = makeCtx({
-    url: "http://x/v1/contexts/policy?principalId=alice&scope=group:web-project-p1",
+    url: "http://x/v1/contexts/group:web-project-p1/ambient-policy?principalId=alice",
     contexts: ["group:web-project-p1"],
     store,
     homeChannels,
@@ -213,11 +213,11 @@ test("a project with a home channel reads and writes the channel's policy, which
   const write = makeCtx({
     body: {
       principalId: "alice",
-      scope: "group:web-project-p1",
       orders: "watch the pipeline",
       bots: { "adp-upgrade-ci": { mode: "action" } },
       baseUpdatedAt: policy.updatedAt,
     },
+    scope: "group:web-project-p1",
     contexts: ["group:web-project-p1"],
     store,
     homeChannels,
