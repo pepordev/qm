@@ -1,5 +1,4 @@
 import type { UpgradeTarget } from "../../../plugins/chassis/src/websocket-relay.ts";
-import type { UNATTENDED_ADMIN_GRANTS } from "../control-service.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readCookie } from "../../../plugins/portal/src/session.ts";
 import { CAPABILITY_HEADER } from "../contract.ts";
@@ -13,6 +12,7 @@ import type { CapabilityClaims } from "../../auth/capability-token.ts";
 import type { PortalIdentity } from "../../auth/portal-identity.ts";
 import { withModelRequestContext } from "../../model/request-context.ts";
 import type { TenantKey } from "../../tenants/lookup.ts";
+import type { Tenant } from "../../tenants/context.ts";
 
 export interface BaseCtx {
   req: IncomingMessage;
@@ -26,8 +26,10 @@ export interface BaseCtx {
   pathname: string;
   method: string;
   params: Record<string, string>;
+  tenant?: Tenant;
   capability?: CapabilityClaims | null;
   upgrade?: UpgradeTarget;
+  adminAccess?: AdminAccess;
 }
 
 export interface ApiCtx extends BaseCtx {
@@ -49,7 +51,7 @@ export type RouteActor = "person" | "system" | `${"query" | "body"}.${string}`;
 export interface AdminAccess {
   agent?: "anyone" | { portalOnly: string };
   privateRead?: "always" | "unless-org-scope";
-  unattended?: { grant: (typeof UNATTENDED_ADMIN_GRANTS)[number]; summary: string };
+  owner?: true;
 }
 
 export type Route<C extends BaseCtx = ApiCtx> = {
@@ -64,6 +66,11 @@ export type Route<C extends BaseCtx = ApiCtx> = {
   streamBody?: true;
 } & ({ method: string; path: string } | { match: (method: string, pathname: string) => boolean });
 
+export function tenantOf(ctx: Pick<BaseCtx, "tenant">): Tenant {
+  if (!ctx.tenant) throw new Error("No tenant is bound to this request");
+  return ctx.tenant;
+}
+
 export function withActor<C extends BaseCtx>(actor: RouteActor, routes: Route<C>[]): Route<C>[] {
   return routes.map((route) => ({ actor, ...route }));
 }
@@ -74,6 +81,7 @@ export function withAdmin<C extends BaseCtx>(routes: Route<C>[]): Route<C>[] {
 
 export async function run<C extends BaseCtx>(route: Route<C>, params: Record<string, string>, ctx: C): Promise<void> {
   ctx.params = params;
+  if (route.admin) ctx.adminAccess = route.admin;
   await withModelRequestContext(ctx.capability ?? {}, () => route.handle(ctx));
 }
 

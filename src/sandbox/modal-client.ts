@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { resolveModalImage } from "./modal-image.ts";
-import { swallow } from "../util/errors.ts";
+import { errText, swallow } from "../util/errors.ts";
 
 export interface ModalCommandResult {
   stdout: string;
@@ -70,17 +70,13 @@ const MAX_LIFETIME_MS = 24 * 3600_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 12 * 3600_000;
 const DEFAULT_MAX_COMMAND_MS = 3600_000;
 const DEFAULT_CPUS = 1;
-const DEFAULT_MEMORY_MB = 2048;
+export const DEFAULT_MEMORY_MB = 2048;
 export const MODAL_EXEC_GRACE_MS = 30_000;
 export const MODAL_MAX_EXEC_ARG_BYTES = 64 * 1024;
 const SNAPSHOT_CALL_TIMEOUT_MS = 600_000;
 
 function wholeSeconds(ms: number): number {
   return Math.max(1000, Math.ceil(ms / 1000) * 1000);
-}
-
-function errText(err: unknown): string {
-  return String((err as Error)?.message ?? err);
 }
 
 type ModalSdk = typeof import("modal");

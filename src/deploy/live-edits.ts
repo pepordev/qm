@@ -1,18 +1,19 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AuditLog } from "../audit/audit-log.ts";
+import type { AuditEvent } from "../audit/audit-log.ts";
 import type { LeaderLease } from "../persistence/leader-lease.ts";
 import { claimThenBind } from "../tenants/claim.ts";
 import { errMessage, reportFailure } from "../util/errors.ts";
 import { bytes, normalizeRelPath } from "./deploy-fs.ts";
 import type { DeployProvider } from "./deploy-provider.ts";
+import type { DeployGitTreeFile } from "./deploy-git-store.ts";
 import {
   currentVersionOf,
   type DeployEndpoint,
   type DeployStore,
-  type Deployment,
-  type DeploymentDraft,
-  type DeploymentVersion,
+  type PublishedApp,
+  type AppDraft,
+  type AppVersion,
 } from "./deploy-store.ts";
 
 export const LIVE_EDIT_PUBLISH_DELAY_MS = 2 * 60_000;
@@ -32,22 +33,38 @@ export interface LiveEditSaved {
 interface LiveEditDeps {
   deployStore: DeployStore;
   provider: DeployProvider;
-  auditLog: AuditLog;
+  recordAudit: (e: AuditEvent) => void;
   leaderLease: LeaderLease;
   publishDelayMs?: number;
   withDeployLock<T>(id: string, fn: () => Promise<T>): Promise<T>;
-  applyVersion(id: string, version: DeploymentVersion): Promise<DeployEndpoint>;
+  applyVersion(id: string, version: AppVersion): Promise<DeployEndpoint>;
   markVersionRunning(id: string, version: number, endpoint: DeployEndpoint): Promise<void>;
-  withDeploymentEnv(d: Deployment, version: DeploymentVersion): Promise<DeploymentVersion>;
+  withAppEnv(d: PublishedApp, version: AppVersion): Promise<AppVersion>;
 }
 
 type AppFile = { path: string; data: Uint8Array };
-type SavedSource = { files: ReadonlyArray<{ path: string; data: string | Uint8Array }> } | { commit: string };
+type SavedSource =
+  | { files: ReadonlyArray<{ path: string; data: string | Uint8Array }> }
+  | { commit: string }
+  | { written: readonly AppFile[]; deletedPaths: readonly string[] };
+
+export interface SavedApp {
+  draft: AppDraft | null;
+  commit: string;
+  tree: DeployGitTreeFile[];
+}
 
 interface Snapshot {
   tree: Map<string, string>;
   read(paths: string[]): Promise<AppFile[]>;
-  commit(base: string): Promise<string>;
+  commit(): Promise<string>;
+}
+
+interface SourceChange {
+  saved: SavedApp;
+  next: Snapshot;
+  changed: Array<{ path: string; sha: string }>;
+  deletedPaths: string[];
 }
 
 function gitBlobSha(data: Uint8Array): string {
@@ -66,7 +83,7 @@ function devEntrypoint(files: readonly AppFile[]): string | undefined {
   return devScript.safeParse(parsed).success ? `${DEV_INSTALL} && npm run dev` : undefined;
 }
 
-function draftVersion(current: DeploymentVersion, draft: DeploymentDraft): DeploymentVersion {
+function draftVersion(current: AppVersion, draft: AppDraft): AppVersion {
   return { ...current, commit: draft.commit, entrypoint: draft.entrypoint };
 }
 
@@ -74,13 +91,41 @@ export function createLiveEdits(deps: LiveEditDeps) {
   const store = deps.deployStore;
   const publishDelayMs = deps.publishDelayMs ?? LIVE_EDIT_PUBLISH_DELAY_MS;
 
-  async function runningVersion(d: Deployment): Promise<DeploymentVersion | undefined> {
+  async function runningVersion(d: PublishedApp): Promise<AppVersion | undefined> {
     const current = currentVersionOf(d);
     const draft = current && deps.provider.liveEdit ? await store.draftOf(d.id) : null;
     return current && draft ? draftVersion(current, draft) : current;
   }
 
-  async function snapshotOf(id: string, source: SavedSource): Promise<Snapshot> {
+  async function savedHeadOf(d: PublishedApp) {
+    const draft = await store.draftOf(d.id);
+    const commit = draft?.commit ?? currentVersionOf(d)?.commit;
+    return commit ? { draft, commit } : null;
+  }
+
+  async function savedOf(d: PublishedApp): Promise<SavedApp | null> {
+    const head = await savedHeadOf(d);
+    return head ? { ...head, tree: await store.commitTreeOf(d.id, head.commit) } : null;
+  }
+
+  async function snapshotOf(id: string, source: SavedSource, saved: SavedApp): Promise<Snapshot> {
+    if ("written" in source) {
+      const { written, deletedPaths } = source;
+      const tree = new Map(saved.tree.map((f) => [f.path, f.sha]));
+      for (const f of written) tree.set(f.path, gitBlobSha(f.data));
+      for (const path of deletedPaths) tree.delete(path);
+      return {
+        tree,
+        read: async (paths) => {
+          const kept = saved.tree.filter((f) => paths.includes(f.path) && !written.some((w) => w.path === f.path));
+          return [
+            ...written.filter((f) => paths.includes(f.path)),
+            ...(await store.filesIn(id, kept)).map((f) => ({ path: f.path, data: bytes(f.data) })),
+          ];
+        },
+        commit: () => store.commitDraft(id, [...written], saved.commit, [...deletedPaths]),
+      };
+    }
     if ("commit" in source) {
       const tree = new Map((await store.commitTreeOf(id, source.commit)).map((f) => [f.path, f.sha]));
       return {
@@ -97,20 +142,35 @@ export function createLiveEdits(deps: LiveEditDeps) {
     return {
       tree: new Map(files.map((f) => [f.path, gitBlobSha(f.data)])),
       read: async (paths) => files.filter((f) => paths.includes(f.path)),
-      commit: (base) => store.commitDraft(id, files, base),
+      commit: () => store.commitDraft(id, files, saved.commit),
     };
   }
 
-  async function save(before: Deployment, actor: string, source: SavedSource): Promise<LiveEditSaved | null> {
+  async function changeOf(id: string, saved: SavedApp, source: SavedSource): Promise<SourceChange> {
+    const next = await snapshotOf(id, source, saved);
+    const known = new Map(saved.tree.map((f) => [f.path, f.sha]));
+    return {
+      saved,
+      next,
+      changed: [...next.tree].filter(([path, sha]) => known.get(path) !== sha).map(([path, sha]) => ({ path, sha })),
+      deletedPaths: [...known.keys()].filter((path) => !next.tree.has(path)),
+    };
+  }
+
+  async function save(
+    before: PublishedApp,
+    actor: string,
+    source: SavedSource | SourceChange,
+  ): Promise<LiveEditSaved | null> {
     const current = currentVersionOf(before);
     const liveEdit = deps.provider.liveEdit;
     if (!liveEdit || before.status !== "running" || !current?.commit) return null;
-    const draft = await store.draftOf(before.id);
-    const base = draft?.commit ?? current.commit;
-    const known = new Map((await store.commitTreeOf(before.id, base)).map((f) => [f.path, f.sha]));
-    const next = await snapshotOf(before.id, source);
-    const changedPaths = [...next.tree].filter(([path, sha]) => known.get(path) !== sha).map(([path]) => path);
-    const deletedPaths = [...known.keys()].filter((path) => !next.tree.has(path));
+    const base = "next" in source ? source.saved : await savedOf(before);
+    if (!base) return null;
+    const change = "next" in source ? source : await changeOf(before.id, base, source);
+    const { next, deletedPaths } = change;
+    const { draft } = base;
+    const changedPaths = change.changed.map((f) => f.path);
     if (!changedPaths.length && !deletedPaths.length)
       return {
         changed: 0,
@@ -126,9 +186,9 @@ export function createLiveEdits(deps: LiveEditDeps) {
     const restart = !hot || switched || changed.some((f) => DEPENDENCY_MANIFESTS.has(f.path));
     const target = { ...current, entrypoint: dev ?? current.entrypoint };
     const [committed, edited] = await Promise.allSettled([
-      next.commit(base),
+      next.commit(),
       deps
-        .withDeploymentEnv(before, target)
+        .withAppEnv(before, target)
         .then((version) => liveEdit(before, version, { files: changed, deletedPaths, restart })),
     ]);
     if (committed.status === "rejected")
@@ -140,7 +200,7 @@ export function createLiveEdits(deps: LiveEditDeps) {
         : committed.reason;
     const now = Date.now();
     const publishAt = now + publishDelayMs;
-    const saved: DeploymentDraft = {
+    const saved: AppDraft = {
       deploymentId: before.id,
       commit: committed.value,
       entrypoint: target.entrypoint,
@@ -153,7 +213,7 @@ export function createLiveEdits(deps: LiveEditDeps) {
     await store.putDraft(saved).catch((put: unknown) => {
       throw edited.status === "rejected" ? new AggregateError([put, edited.reason], "saving the edit failed") : put;
     });
-    deps.auditLog.record({
+    deps.recordAudit({
       at: now,
       principalId: actor,
       action: "deploy_live_edit",
@@ -190,7 +250,7 @@ export function createLiveEdits(deps: LiveEditDeps) {
         const v = (await store.addVersionFromCommit(id, draft.commit)) ?? current;
         await deps.markVersionRunning(id, v.version, endpoint);
         await store.deleteDraft(id);
-        deps.auditLog.record({
+        deps.recordAudit({
           at: Date.now(),
           principalId: draft.savedBy,
           action: "deploy_version",
@@ -204,7 +264,7 @@ export function createLiveEdits(deps: LiveEditDeps) {
           (r: unknown) => [r],
         );
         const failure = [e, ...restore].map(errMessage).join("; putting the saved edits back also failed: ");
-        deps.auditLog.record({
+        deps.recordAudit({
           at: Date.now(),
           principalId: draft.savedBy,
           action: "deploy_version",
@@ -241,5 +301,5 @@ export function createLiveEdits(deps: LiveEditDeps) {
     return published ?? 0;
   }
 
-  return { runningVersion, save, publishDue };
+  return { runningVersion, savedHeadOf, savedOf, changeOf, save, publishDue };
 }

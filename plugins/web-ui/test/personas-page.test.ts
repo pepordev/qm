@@ -41,7 +41,7 @@ interface Grant {
 
 const defaultAccess = (): Grant[] => [
   { scopeId: "personal:tester", role: "owner", personasEnabled: true },
-  { scopeId: "channel:C9", role: "read", label: "design", personasEnabled: true },
+  { scopeId: "channel:C9", role: "read", label: "#design", personasEnabled: true },
 ];
 
 let calls: Call[] = [];
@@ -116,6 +116,8 @@ const { vite, dom, close } = await browserEnv({
         { session: { id: "s-new", type: "dm", scopeId: "personal:tester", threadRef: "web:tester:new", createdAt: 1 } },
         201,
       );
+    if (path === "/api/sessions/s-new/persona" && method === "PUT")
+      return json({ persona: { id: "p-cy", name: "Cy", sessionModelId: "alpha" } });
     if (path.includes("/persona")) return json({ persona: null });
     if (path.startsWith("/api/sessions/s-new"))
       return json({
@@ -125,10 +127,10 @@ const { vite, dom, close } = await browserEnv({
     if (path.startsWith("/api/runtime-config"))
       return json({
         scopeId: new URL(path, "http://localhost").searchParams.get("scopeId") ?? "personal:tester",
-        models: [],
-        modelCatalog: {},
-        orgDefault: { modelId: null, revision: 0 },
-        effective: {},
+        models: ["alpha"],
+        modelCatalog: { alpha: { id: "alpha", label: "Alpha", buttonLabel: "Alpha", provider: "anthropic" } },
+        orgDefault: { modelId: "alpha", revision: 1 },
+        effective: { modelId: "alpha" },
         scopeOverride: null,
       });
     return json({});
@@ -145,13 +147,14 @@ after(close);
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-async function mountPage() {
+async function mountPage(openId?: string) {
   const main = document.querySelector("main")!;
   const { appState } = await vite.ssrLoadModule("/src/shell-state.ts");
   const personasModule = await vite.ssrLoadModule("/src/personas.ts");
   appState.currentView = "personas";
   appState.mainEl = main;
   appState.me = { user: "tester", org: "acme", companyName: "Acme" };
+  if (openId) personasModule.openPersonaById(openId);
   await personasModule.renderPersonasPage();
   return { main, personasModule };
 }
@@ -215,7 +218,7 @@ test("when personas are off for the person, Browse has no Personas entry and the
   );
 });
 
-test("Chat starts a conversation and sets its persona before anything is sent", async () => {
+test("Chat starts a conversation, sets its persona before anything is sent, and opens on the model core started it on", async () => {
   const { main } = await mountPage();
   calls = [];
   button(main, "Chat", "Cy").click();
@@ -231,6 +234,9 @@ test("Chat starts a conversation and sets its persona before anything is sent", 
   );
   const { sessionsState } = await vite.ssrLoadModule("/src/sessions.ts");
   assert.equal(sessionsState.list.find((s: { id: string }) => s.id === "s-new")?.personaId, "p-cy");
+  assert.deepEqual(JSON.parse(dom.window.localStorage.getItem("web-ui:model-picks") ?? "[]"), [
+    ["web:tester:new", "alpha"],
+  ]);
 });
 
 test("Fork hands off to QM in a new chat instead of copying on the page", async () => {
@@ -274,11 +280,21 @@ test("a reader sees each part of the persona with nothing to add or remove", asy
     Skills: { actions: [], items: [] },
     Crons: { actions: ["New cron"], items: [] },
     Credentials: { actions: [], items: ["github"] },
-    "Slack channels": { actions: [], items: ["design"] },
+    "Channels and groups": { actions: [], items: ["#design"] },
     "Who has access": { actions: [], items: ["You"] },
     History: { actions: ["Show 3 versions"], items: [] },
   });
   assert.equal(main.querySelector(".persona-item-remove"), null);
+});
+
+test("a channel or group with no name and no conversation here is named as the rest of the UI names it", async () => {
+  access = [
+    { scopeId: "personal:tester", role: "owner", personasEnabled: true },
+    { scopeId: "channel:C7", role: "read", personasEnabled: true },
+    { scopeId: "group:G7", role: "read", personasEnabled: true },
+  ];
+  const { main } = await openPersonaPage("Ada");
+  assert.deepEqual(sections(main)["Channels and groups"]!.items, ["Shared channel", "Group"]);
 });
 
 function searchFor(root: ParentNode, text: string): HTMLInputElement {
@@ -359,9 +375,9 @@ test("Add channel searches your Slack channels on the page and adds one with cha
     return true;
   };
   calls = [];
-  main.querySelector<HTMLButtonElement>('button[aria-label="Remove design"]')!.click();
+  main.querySelector<HTMLButtonElement>('button[aria-label="Remove #design"]')!.click();
   await settle();
-  assert.equal(asked, "Remove design from Ada?");
+  assert.equal(asked, "Remove #design from Ada?");
   assert.deepEqual(putBody(), { access: [{ scopeId: "personal:tester", role: "owner" }] });
 });
 
@@ -653,7 +669,7 @@ test("people and groups the Personas flag doesn't reach are marked with where an
     { scopeId: "personal:tester", role: "owner", personasEnabled: true },
     { scopeId: "personal:bo@acme.com", role: "read", label: "Bo Person", personasEnabled: false },
     { scopeId: "org:acme", role: "read", personasEnabled: false },
-    { scopeId: "channel:C9", role: "read", label: "design", personasEnabled: false },
+    { scopeId: "channel:C9", role: "read", label: "#design", personasEnabled: false },
   ];
   const { main } = await openPersonaPage("Ada");
   const notes = (scope: string) =>
@@ -670,7 +686,7 @@ test("people and groups the Personas flag doesn't reach are marked with where an
   );
   assert.deepEqual(notes("org:acme"), [orgNote]);
   const channels = [...main.querySelectorAll(".persona-section")].find(
-    (section) => section.querySelector("h3")?.textContent?.trim() === "Slack channels",
+    (section) => section.querySelector("h3")?.textContent?.trim() === "Channels and groups",
   )!;
   assert.equal(channels.querySelector(".persona-item .hint"), null);
   assert.equal(channels.querySelector(".permission-note")?.textContent?.trim(), orgNote);
@@ -692,49 +708,57 @@ test("Share on a list row and on the page open the same search on the page, with
   assert.equal(document.activeElement, main.querySelector("#persona-grantee-search"));
 });
 
-test("the conversation shows its persona, and clearing it unsets the session's persona", async () => {
+test("the conversation shows its persona", async () => {
   const { personasModule } = await mountPage();
-  const { sessionsState } = await vite.ssrLoadModule("/src/sessions.ts");
   const { render } = await vite.ssrLoadModule("lit");
-  sessionsState.list = [
-    { id: "s-1", type: "dm", scopeId: "personal:tester", threadRef: "web:tester:1", createdAt: 1, personaId: "p-ada" },
-  ];
   const host = document.createElement("div");
-  let redraws = 0;
-  const draw = () =>
-    render(
-      personasModule.sessionPersonaChip(sessionsState.list[0], () => (redraws++, draw())),
-      host,
-    );
-  draw();
+  render(personasModule.sessionPersonaChip({ id: "s-1", personaId: "p-ada" }), host);
   assert.equal(host.textContent?.trim(), "🧮Ada");
-  calls = [];
-  host.querySelector<HTMLButtonElement>('button[aria-label="Stop using Ada"]')!.click();
-  await settle();
-  assert.deepEqual(
-    calls.map((c) => [c.method, c.path, c.body]),
-    [["PUT", "/api/sessions/s-1/persona", { personaId: null }]],
-  );
-  assert.equal(sessionsState.list[0].personaId, undefined);
-  assert.equal(redraws, 1);
-  assert.equal(host.querySelector(".session-persona-badge"), null);
+});
+
+test("opening a persona from the list pushes browser history", async () => {
+  const { appState } = await vite.ssrLoadModule("/src/shell.ts");
+  const { renderPersonasPage } = await vite.ssrLoadModule("/src/personas.ts");
+  appState.currentView = "personas";
+  appState.mainEl = document.querySelector("main")!;
+  appState.me = { user: "tester", org: "test" };
+  const pushed: string[] = [];
+  const origPush = window.history.pushState.bind(window.history);
+  window.history.pushState = (s, t, url) => (pushed.push(String(url)), origPush(s, t, url));
+  try {
+    await renderPersonasPage();
+    document.querySelector<HTMLButtonElement>('.persona-row-main[aria-label="Open Ada"]')!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(pushed, ["/personas/p-ada"]);
+  } finally {
+    window.history.pushState = origPush;
+  }
 });
 
 test("a persona has its own link, so /personas/<id> opens it and its page keeps the address", async () => {
-  const main = document.querySelector("main")!;
-  const { appState } = await vite.ssrLoadModule("/src/shell-state.ts");
-  const personasModule = await vite.ssrLoadModule("/src/personas.ts");
-  appState.currentView = "personas";
-  appState.mainEl = main;
-  appState.me = { user: "tester", org: "acme", companyName: "Acme" };
-  personasModule.openPersonaById("p-bo");
-  await personasModule.renderPersonasPage();
+  const { main } = await mountPage("p-bo");
   await settle();
   assert.equal(main.querySelector(".persona-heading")?.textContent?.trim(), "Bo");
   assert.equal(window.location.pathname, "/personas/p-bo");
   button(main, "Personas").click();
   await settle();
   assert.equal(window.location.pathname, "/personas");
+});
+
+test("the persona model dropdown stays working after saving and after reopening", async () => {
+  const { main } = await openPersonaPage("Ada");
+  const open = () => main.querySelector<HTMLButtonElement>(".context-model .loadout-button")!.click();
+  button(main, "Save").click();
+  await settle();
+  open();
+  assert.ok(main.querySelector(".context-model .loadout-popover"));
+  assert.equal(flash(main), "Saved.");
+  button(main, "Personas").click();
+  await settle();
+  button(main, "Edit", "Ada").click();
+  await settle();
+  open();
+  assert.ok(main.querySelector(".context-model .loadout-popover"));
 });
 
 test("New skill opens the skill editor already set to the persona", async () => {

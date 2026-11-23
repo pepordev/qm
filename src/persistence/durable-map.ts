@@ -9,7 +9,7 @@ import {
 } from "./pg-pool.ts";
 import { jsonbStringify } from "../util/text.ts";
 import { tenantTables, type TenantTable, type TenantTableOptions } from "../tenants/migrations.ts";
-import { claimFunction, claimRows, type ClaimedRow } from "../tenants/claim.ts";
+import { claimFunction, claimRows, servingTenant, type ClaimedRow } from "../tenants/claim.ts";
 
 export interface DurableMapSelect<T, K extends Extract<keyof T, string>> {
   omit?: readonly K[];
@@ -27,6 +27,7 @@ export interface DurableMap<T> {
     query: DurableMapSelect<T, K>,
   ): Promise<Array<[string, Omit<T, K>]>>;
   get(id: string): Promise<T | null>;
+  getMany(ids: readonly string[]): Promise<T[]>;
   put(id: string, value: T): Promise<void>;
   putIfAbsent(id: string, value: T): Promise<T>;
   insertIfAbsent(id: string, value: T): Promise<boolean>;
@@ -85,6 +86,21 @@ function mapMigrations(
       claimFunction(`claim_${table}_tenants`, "", `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table}`),
     ],
   };
+  const servingClaims = {
+    id: `durable-map/${table}/0022-serving-claims`,
+    statements: [
+      claimFunction(
+        `claim_${table}`,
+        "",
+        `SELECT tenant_id, id FROM ${table} WHERE true${servingTenant("tenant_id")} ORDER BY tenant_id, id`,
+      ),
+      claimFunction(
+        `claim_${table}_tenants`,
+        "",
+        `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table} WHERE true${servingTenant("tenant_id")}`,
+      ),
+    ],
+  };
   const migration = {
     id: `durable-map/${table}/0001`,
     statements: [
@@ -97,7 +113,7 @@ function mapMigrations(
     ...extraMigrations,
     ...VERSIONS_TENANCY,
     ...tenancy,
-    ...(tenancy.length ? [claim, claimTenants] : []),
+    ...(tenancy.length ? [claim, claimTenants, servingClaims] : []),
     ...indexedFields.flatMap((field) => {
       if (!/^[a-z_][a-z0-9_]*$/i.test(field)) throw new Error(`invalid index field: ${field}`);
       return [
@@ -120,6 +136,17 @@ function mapMigrations(
               `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table} WHERE lower(json->>'${field}') = lower(value)`,
             ),
             `DROP FUNCTION IF EXISTS ${claimWhereName(table, field)}(text)`,
+          ],
+        },
+        {
+          id: `durable-map/${table}/claim-tenants-${field.toLowerCase()}-serving`,
+          statements: [
+            claimFunction(
+              claimTenantsWhereName(table, field),
+              "value text",
+              `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table}
+                WHERE lower(json->>'${field}') = lower(value)${servingTenant("tenant_id")}`,
+            ),
           ],
         },
         {
@@ -291,6 +318,11 @@ export function createPostgresMap<T>(
       await ready();
       const rows = await pg.q(`SELECT json FROM ${table} WHERE id = $1`, [id]);
       return rows.length ? (rows[0]!.json as T) : null;
+    },
+    async getMany(ids) {
+      if (!ids.length) return [];
+      await ready();
+      return (await pg.q(`SELECT json FROM ${table} WHERE id = ANY($1::text[])`, [ids])).map((row) => row.json as T);
     },
     async put(id, value) {
       await withBump((client) =>

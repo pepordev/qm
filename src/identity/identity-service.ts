@@ -8,7 +8,7 @@ import { externalMemberActive, type ExternalMember } from "./external-members.ts
 
 interface IdentityProvider {
   resolve(actor: ActorAssertion): Principal;
-  classify(externalId: string, isExternalGuest?: boolean): Principal;
+  classify(externalId: string, isExternalGuest?: boolean, vouchedByHost?: boolean): Principal;
 }
 
 type DeactivationSource = "manual" | "directory-sync";
@@ -88,7 +88,7 @@ export function createIdentityService(
     directorySyncProtected.some((id) => personKey(id) === key) || roster().externals.has(key);
   const storeKeys = (externalId: string): string[] => personIds(externalId).map(foldPrincipalId).filter(Boolean);
 
-  function classify(externalId: string, isExternalGuest?: boolean): Principal {
+  function classify(externalId: string, isExternalGuest?: boolean, vouchedByHost?: boolean): Principal {
     const id = canonicalPerson(externalId);
     const key = personKey(externalId);
     const { deactivated, externals } = roster();
@@ -96,7 +96,7 @@ export function createIdentityService(
     const external = externals.get(key);
     const inactive =
       record?.source === "manual" ||
-      (record?.source === "directory-sync" && !keptByDirectorySync(key)) ||
+      (record?.source === "directory-sync" && !vouchedByHost && !keptByDirectorySync(key)) ||
       (external !== undefined && !externalMemberActive(external));
     const type: Principal["type"] = inactive || isExternalGuest ? "guest" : "internal";
     return { id, type };
@@ -108,13 +108,13 @@ export function createIdentityService(
     const existing = deactivated.get(key);
     if (existing && (existing.source === "manual" || existing.source === source)) return;
     const record: DeactivationRecord = { principalId: externalId, source, at: Date.now() };
-    deactivated.set(key, record);
     await store.put(foldPrincipalId(externalId), record);
+    deactivated.set(key, record);
   }
 
   async function reactivateNow(externalId: string): Promise<void> {
-    roster().deactivated.delete(personKey(externalId));
     for (const key of storeKeys(externalId)) await store.delete(key);
+    roster().deactivated.delete(personKey(externalId));
   }
 
   return {
@@ -151,14 +151,14 @@ export function createIdentityService(
     },
     putExternalMember(m: ExternalMember): Promise<void> {
       return exclusive(async () => {
-        roster().externals.set(personKey(m.email), m);
         await externalStore.put(foldPrincipalId(m.email), m);
+        roster().externals.set(personKey(m.email), m);
       });
     },
     removeExternalMember(principalId: string): Promise<void> {
       return exclusive(async () => {
-        roster().externals.delete(personKey(principalId));
         for (const key of storeKeys(principalId)) await externalStore.delete(key);
+        roster().externals.delete(personKey(principalId));
       });
     },
     refresh,

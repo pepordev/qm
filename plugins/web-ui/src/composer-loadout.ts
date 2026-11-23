@@ -1,5 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelMetadata } from "./pi-models.ts";
+import { modelBrand } from "./icons.ts";
 import { EFFORT_LEVELS, migrateStoredModelValue, type EffortLevel, type ModelOption } from "./model-options.ts";
 
 export interface LoadoutEntry {
@@ -7,8 +8,6 @@ export interface LoadoutEntry {
   effort: EffortLevel;
   fast: boolean;
 }
-
-export const LOADOUT_CAP = 8;
 
 const ULTRAFAST_BASE_MODELS = new Map([
   ["gpt-6-astra-ultrafast", "gpt-6-astra"],
@@ -55,17 +54,16 @@ export function parseLoadout(raw: string | null): LoadoutEntry[] {
         continue;
       entries.push({ value: entry.value, effort: entry.effort, fast: entry.fast === true });
     }
-    return uniqueLoadout(entries).slice(0, LOADOUT_CAP);
+    return uniqueLoadout(entries);
   } catch {
     return [];
   }
 }
 
 export function upsertLoadout(entries: readonly LoadoutEntry[], entry: LoadoutEntry): LoadoutEntry[] {
-  const next = uniqueLoadout(entries).slice(0, LOADOUT_CAP);
+  const next = uniqueLoadout(entries);
   const index = next.findIndex(({ value }) => presetModelId(value) === presetModelId(entry.value));
   if (index >= 0) next[index] = { ...entry };
-  else if (next.length === LOADOUT_CAP) next[LOADOUT_CAP - 1] = { ...entry };
   else next.push({ ...entry });
   return next;
 }
@@ -77,7 +75,7 @@ export function reconcileLoadout(
 ): LoadoutEntry[] {
   const available = new Set(options.map(({ value }) => value));
   const next = uniqueLoadout(entries).filter((entry) => available.has(entry.value));
-  return available.has(active.value) ? upsertLoadout(next, active) : next.slice(0, LOADOUT_CAP);
+  return available.has(active.value) ? upsertLoadout(next, active) : next;
 }
 
 export function effortLevelsForModel(model?: Model<Api>): Array<{ value: EffortLevel; label: string }> {
@@ -102,6 +100,30 @@ export function modelLoadoutOptions(options: readonly ModelOption[], entries: re
   });
 }
 
+const BRAND_ORDER = ["claude", "openai", "gemini"] as const;
+
+export interface ModelProviderGroup {
+  label: string;
+  options: ModelOption[];
+}
+
+export function groupModelsByProvider(options: readonly ModelOption[]): ModelProviderGroup[] {
+  const groups = new Map<string, { rank: number; options: ModelOption[] }>();
+  for (const option of options) {
+    const group = groups.get(option.groupLabel);
+    if (group) {
+      group.options.push(option);
+      continue;
+    }
+    const brand = modelBrand(option.displayProvider ?? String(option.model.provider));
+    const rank = BRAND_ORDER.findIndex((key) => key === brand);
+    groups.set(option.groupLabel, { rank: rank < 0 ? BRAND_ORDER.length : rank, options: [option] });
+  }
+  return [...groups]
+    .sort(([a, x], [b, y]) => x.rank - y.rank || a.localeCompare(b))
+    .map(([label, { options }]) => ({ label, options }));
+}
+
 const LOADOUT_STORAGE_KEY = "web-ui:loadout";
 
 export function loadLoadout(key = LOADOUT_STORAGE_KEY): LoadoutEntry[] {
@@ -118,7 +140,7 @@ export function loadLoadout(key = LOADOUT_STORAGE_KEY): LoadoutEntry[] {
 
 export function saveLoadout(entries: LoadoutEntry[], key = LOADOUT_STORAGE_KEY): void {
   try {
-    localStorage.setItem(key, JSON.stringify(entries.slice(0, LOADOUT_CAP)));
+    localStorage.setItem(key, JSON.stringify(entries));
   } catch {
     return;
   }

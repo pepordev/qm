@@ -29,8 +29,8 @@ export interface CachedMessage extends SurfaceKey {
   deleted?: boolean;
   deletedAt?: number;
   handled?: boolean;
-  /** Bot post the Slack sender gate rejected: stored as context, acted on only via an explicit bot-ledger entry. */
   senderGated?: boolean;
+  ambientClaimed?: boolean;
   createdAt: number;
 }
 
@@ -70,7 +70,6 @@ export interface IngestEvent extends SurfaceKey {
   editedAt?: number;
   deleted?: boolean;
   handled?: boolean;
-  /** Bot post the Slack sender gate rejected: stored as context, acted on only via an explicit bot-ledger entry. */
   senderGated?: boolean;
   createdAt?: number;
   files?: Array<{ fileId: string; name?: string; title?: string; size?: number; mimetype?: string }>;
@@ -114,6 +113,7 @@ export type LiveFallback = (container: string, opts: ReadMessagesOpts) => Promis
 export interface SurfaceCache {
   ingest(events: IngestEvent[]): Promise<{ upserted: number }>;
   markHandled(container: string, ts: string, key?: SurfaceKey): Promise<void>;
+  claimForAmbient(container: string, timestamps: string[], key?: SurfaceKey): Promise<string[]>;
   readMessages(container: string, opts?: ReadMessagesOpts): Promise<CachedMessage[]>;
   revisedSince(container: string, since: number, opts?: RevisedSinceOpts): Promise<CachedMessage[]>;
   search(query: string, opts?: SearchOpts): Promise<CachedMessage[]>;

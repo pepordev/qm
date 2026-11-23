@@ -230,10 +230,11 @@ mock.module("@slack/web-api", {
 const { slackPluginConfigFromEnv, startSlackPlugin } = await import("../src/slack/index.ts");
 
 class FakeCore implements SlackCoreClient {
-  async decideDeploymentAccess(): Promise<string> {
+  async decideAppAccess(): Promise<string> {
     throw new Error("not used");
   }
   async inboxSlackMessage(): Promise<void> {}
+  invitedExternal = () => false;
   readonly turns: any[] = [];
   readonly ingests: any[][] = [];
   readonly directories: any[] = [];
@@ -295,22 +296,23 @@ class FakeCore implements SlackCoreClient {
     this.turns.push(body);
     if (this.submitError) throw this.submitError;
     if (this.queuedRunId) {
-      // The first submit enqueues the run; a later one arrives while it is live, so core folds
-      // it in as a steer and answers with the LIVE run's id (src/api/app-turn.ts).
       const steered = this.heldRunClaimed;
       this.heldRunClaimed = true;
       return { status: "queued", runId: this.queuedRunId, ...(steered ? { steered: true as const } : {}) };
     }
     return this.result;
   }
-  async waitRun(runId: string, hooks?: { onReplying?(): void }): Promise<TurnResult | null> {
+  firstBlock?: { text: string; persona?: TurnResult["persona"] };
+  async waitRun(
+    runId: string,
+    hooks?: { onReplying?(): void; onFirstBlock?(text: string, persona?: TurnResult["persona"]): void },
+  ): Promise<TurnResult | null> {
     this.polled.push(runId);
     if (this.engageRun) hooks?.onReplying?.();
+    if (this.firstBlock) hooks?.onFirstBlock?.(this.firstBlock.text, this.firstBlock.persona);
     if (this.runGate) await this.runGate;
     return this.result;
   }
-  /** Enqueue `runId` on the first submit and hold waitRun open; every later submit is a
-   *  mid-turn STEER answered with that same live run's id. `finishRun` releases the waiters. */
   holdRun(runId: string): void {
     this.queuedRunId = runId;
     this.heldRunClaimed = false;
@@ -330,10 +332,8 @@ class FakeCore implements SlackCoreClient {
     this.directories.push(body);
     return true;
   }
-  holdDeliveryDispatch<T>(fn: (lost: Promise<void>) => Promise<T>): Promise<T | null> {
-    return fn(new Promise<void>(() => {}));
-  }
-  holdDirectorySync<T>(fn: (lost: Promise<void>) => Promise<T>): Promise<T | null> {
+  async registerGroupRoster(): Promise<void> {}
+  holdDirectorySync<T>(_team: string, fn: (lost: Promise<void>) => Promise<T>): Promise<T | null> {
     return fn(new Promise<void>(() => {}));
   }
 
@@ -341,13 +341,10 @@ class FakeCore implements SlackCoreClient {
     return fn(new Promise<void>(() => {}));
   }
 
-  async claimDeliveries(): Promise<[]> {
-    return [];
-  }
   async ackDelivery(): Promise<void> {}
   async failDelivery(): Promise<void> {}
   deliverySubscriptions = 0;
-  onDeliveryEnqueued(): () => void {
+  serveDeliveries(): () => void {
     this.deliverySubscriptions++;
     return () => {};
   }
@@ -406,6 +403,7 @@ async function fixture(
         ...(options.webUiPublicUrl ? { webUiPublicUrl: options.webUiPublicUrl } : {}),
       },
       core,
+      TENANT,
     ),
   );
   const app = FakeApp.instances.at(-1)!;
@@ -536,9 +534,6 @@ test("a redelivery of a message still in flight on this instance is not treated 
 test("a mid-turn message that STEERS the live run does not post the reply twice", async () => {
   const f = await fixture();
   try {
-    // Core folds a message that lands mid-run into the LIVE run and answers the steering
-    // request with that run's id, flagged `steered` (src/api/app-turn.ts). Only the handler
-    // that started R1 owns its reply; the one that joined must not deliver it a second time.
     f.core.holdRun("R1");
     const first = f.app.emitMessage({ channel: "D1", channel_type: "im", user: "U1", text: "first ask", ts: "300.1" });
     await waitFor(() => f.core.polled.length === 1);
@@ -652,6 +647,28 @@ test("a DM becomes one scoped live turn and one Slack reply", async () => {
       f.client.posts.map((p) => p.text),
       ["agent reply"],
     );
+  } finally {
+    await f.stop();
+  }
+});
+
+test("a DM reply wearing a persona posts under its name and icon", async () => {
+  const f = await fixture();
+  try {
+    f.core.queuedRunId = "R-persona";
+    const persona = { id: "p1", name: "Ada", icon: { kind: "emoji" as const, value: "🎨" } };
+    f.core.firstBlock = { text: "Checking now.", persona };
+    f.core.result = { status: "ok", reply: "on it", persona };
+    await f.app.emitMessage({ channel: "D1", channel_type: "im", user: "U1", text: "hi", ts: "100.1" });
+    assert.equal(f.client.posts.length, 2);
+    for (const post of f.client.posts) {
+      assert.equal(post.username, "Ada");
+      assert.equal(post.icon_emoji, ":art:");
+      assert.deepEqual(post.blocks?.at(-1), {
+        type: "context",
+        elements: [{ type: "mrkdwn", text: "From Ada", verbatim: true }],
+      });
+    }
   } finally {
     await f.stop();
   }
@@ -1710,7 +1727,7 @@ test("thread status is detached from reply delivery and steering cannot take own
   });
   f.core.sessionStatus = {
     start: async (...args) => {
-      starts.push(args.slice(1));
+      starts.push(args.slice(1, 5));
       await network;
     },
     reconcile: async () => {},
@@ -1788,7 +1805,24 @@ test("own task-card status events never enter the mirror, but ordinary bot edits
       deleted_ts: status.ts,
       ts: "200.3",
     });
-    assert.equal(f.core.ingests.flat().filter((event: any) => event.ts === status.ts).length, 0);
+    await f.app.emitMessage({
+      channel: "C1",
+      channel_type: "channel",
+      ...status,
+      ts: "200.4",
+      blocks: [
+        {
+          type: "task_card",
+          task_id: "qm_status:test",
+          title: "Still working: reading Slack docs",
+          status: "in_progress",
+        },
+      ],
+    });
+    assert.equal(
+      f.core.ingests.flat().filter((event: any) => event.ts === status.ts || event.ts === "200.4").length,
+      0,
+    );
     assert.equal(f.core.turns.length, 0);
     await f.app.emitMessage({
       channel: "C1",

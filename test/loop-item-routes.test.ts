@@ -375,7 +375,7 @@ test("edit replaces the proposal and marks it the person's own", async () => {
   assert.equal(view.proposal?.by, "human");
 });
 
-test("send posts through the source adapter, records the outcome, and refuses a resend", async () => {
+test("send posts through the source adapter, records the outcome, and refuses a resend and a Slack bot's turn", async () => {
   const w = world();
   const { loop, item } = await seed(w);
   const sent = await call(w, {
@@ -400,6 +400,14 @@ test("send posts through the source adapter, records the outcome, and refuses a 
   });
   assert.equal(again.status, 409);
   assert.equal(w.sent.length, 1, "a resend never reaches the source");
+  const bot = { ...CAP, botActor: true };
+  await w.loops.store.update(loop.id, { restore: { ...loop, botActor: true } });
+  const ingest = { items: [{ ...ITEM, slack: { ...ITEM.slack, ts: "1.3" } }] };
+  await call(w, { method: "POST", path: `/v1/loops/${loop.id}/items`, body: ingest, capability: bot });
+  const botItem = (await w.loops.items.byLoop(loop.id)).find((entry) => entry.id !== item.id)!;
+  const action = `/v1/loops/${loop.id}/items/${botItem.id}/action`;
+  const botSend = await call(w, { method: "POST", path: action, body: { kind: "send" }, capability: bot });
+  assert.deepEqual([botSend.status, w.sent.length], [403, 1]);
 });
 
 test("send takes a final edit in the same call and a refusal leaves the item held", async () => {
@@ -440,18 +448,35 @@ test("a send with no connected account reads as a conflict, not a crash", async 
 test("dismiss, reopen and the actioned end-state", async () => {
   const w = world();
   const { loop, item } = await seed(w);
+  const output = await w.loops.outputs.capture({
+    loopId: loop.id,
+    itemId: item.id,
+    attemptId: "a",
+    ordinal: 0,
+    shipAction: "send_email",
+    title: "Reply",
+    capturedBy: "agent",
+  });
   const dismissed = await call(w, {
     method: "POST",
     path: `/v1/loops/${loop.id}/items/${item.id}/action`,
     body: { kind: "dismiss" },
   });
   assert.equal((dismissed.body as { item: LedgerItemView }).item.state, "dismissed");
+  assert.deepEqual(
+    (dismissed.body as { outputs: Array<{ id: string }> }).outputs.map((entry) => entry.id),
+    [output.id],
+  );
   const reopened = await call(w, {
     method: "POST",
     path: `/v1/loops/${loop.id}/items/${item.id}/action`,
     body: { kind: "reopen" },
   });
   assert.equal((reopened.body as { item: LedgerItemView }).item.state, "held");
+  assert.deepEqual(
+    (reopened.body as { outputs: Array<{ id: string }> }).outputs.map((entry) => entry.id),
+    [output.id],
+  );
   await w.loops.items.recordAction(item.id, { kind: "send", outcome: "actioned" });
   const again = await call(w, {
     method: "POST",
@@ -569,6 +594,7 @@ test("follow-up runs an agent turn scoped to the item and lands on its thread", 
     ],
   );
   assert.deepEqual(view.proposal?.data, { body: "shorter" });
+  assert.deepEqual((out.body as { outputs: unknown[] }).outputs, []);
 });
 
 test("follow-up needs a message and a wired fire service", async () => {
@@ -831,7 +857,7 @@ test("followup accepts only typed runtime and staged attachment fields", async (
     capability: PORTAL,
   });
   assert.equal(out.status, 200);
-  assert.deepEqual(received, options);
+  assert.deepEqual(received, { ...options, unattended: true }, "a call naming a principal without a signed-in person");
   received = undefined;
   const agent = await call(w, { method: "POST", path, body: { message: "hi", attachments: options.attachments } });
   assert.equal(agent.status, 403);

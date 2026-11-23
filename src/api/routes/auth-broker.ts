@@ -1,18 +1,18 @@
 import { externalAppSharingAllowed } from "../../feature-flags.ts";
-import { createHash } from "node:crypto";
 import { verifySignedPayload } from "../../auth/signed-token.ts";
-import { AdminError } from "../../admin/admin-service.ts";
+import { AdminError, trustedSubjectPrincipal } from "../../admin/admin-service.ts";
 import { sendJson } from "../http.ts";
 import { deployRef, encodeRef } from "../../acl/resource-ref.ts";
 import { externalMemberActive, validEmail } from "../../identity/external-members.ts";
 import { isObj, authorizeAdmin, orgScope, audit, activePrincipal } from "./shared.ts";
-import { type ApiCtx, type Route } from "./route.ts";
+import { tenantOf, type ApiCtx, type Route } from "./route.ts";
 import { inTenant } from "../../tenants/claim.ts";
+import { withTenant } from "../../tenants/context.ts";
 import { tenantAllowsEmail } from "../../tenants/settings.ts";
-import { boundTenant } from "../../tenants/context.ts";
 import { bootTenant } from "../../tenants/boot.ts";
-import { labelOfAppHost, splitAppLabel } from "../../tenants/app-handle.ts";
+import { labelOfAppHost } from "../../tenants/app-handle.ts";
 import { trimTrailingSlashes } from "../../util/text.ts";
+import { externalOrgSchema } from "../../tenants/self-serve.ts";
 
 const NAMESPACE = "authbroker:";
 const MAX_IDS = 64;
@@ -65,7 +65,7 @@ function multitenant(): boolean {
 
 async function rosterAdmits(ctx: ApiCtx, email: string, listed: boolean): Promise<boolean> {
   const { deps } = ctx;
-  const tenant = boundTenant();
+  const tenant = ctx.tenant?.id;
   if (tenant && multitenant()) {
     if (listed || (await tenantAllowsEmail(email)) === true) return true;
     return Boolean((await deps.directory?.tenantsForEmail?.(email))?.some(({ id }) => id === tenant));
@@ -90,9 +90,10 @@ async function admission(ctx: ApiCtx, email: string, listed = false): Promise<Ad
   const allowed =
     deps.identity.classify(email).type === "internal" && (member ? externalMemberActive(member) : configured);
   if (allowed) return { allowed: true, expiresAt: member?.expiresAt };
-  const grants = (await deps.acl?.find({ granteeScopeIds: [`personal:${email}`], kind: "deploy" })) ?? [];
-  const deployments = await app.listDeployments();
-  const granted = deployments.filter(
+  const grants =
+    (await deps.acl?.find(tenantOf(ctx), { granteeScopeIds: [`personal:${email}`], kind: "deploy" })) ?? [];
+  const publishedApps = await app.listApps();
+  const granted = publishedApps.filter(
     (d) =>
       d.status !== "archived" &&
       grants.some(
@@ -116,9 +117,9 @@ async function emailAllowed(ctx: ApiCtx): Promise<void> {
   const email = requestedEmail(ctx);
   if (!email) return;
   const tenants = ctx.deps.directory?.tenantsForEmail;
-  if (boundTenant() || !tenants) return sendJson(ctx.res, 200, await admission(ctx, email));
+  if (ctx.tenant || !tenants) return sendJson(ctx.res, 200, await admission(ctx, email));
   for (const { id } of await tenants(email)) {
-    const admitted = await inTenant(id, () => admission(ctx, email, true));
+    const admitted = await inTenant(id, (tenant) => admission({ ...ctx, tenant }, email, true));
     if (admitted.allowed) return sendJson(ctx.res, 200, admitted);
   }
   return sendJson(ctx.res, 200, { allowed: false });
@@ -141,13 +142,13 @@ async function principalTenants(ctx: ApiCtx): Promise<void> {
   return sendJson(ctx.res, 200, {
     tenants: tenants ? await tenants(principal) : [],
     shared: multitenant(),
+    ...(multitenant() && trustedAssertionSecret(ctx) && ctx.deps.selfServe ? { selfServe: true } : {}),
   });
 }
 
 async function appHostTenant(ctx: ApiCtx, host: string): Promise<string | undefined> {
   const label = labelOfAppHost(host, ctx.deps.deployAppsDomain);
-  const split = label === undefined ? undefined : splitAppLabel(label);
-  return split && ctx.deps.directory?.tenantForAppHandle?.(split.handle);
+  return label && !label.includes(".") ? ctx.deps.directory?.tenantForAppHost?.(label) : undefined;
 }
 
 async function hostTenant(ctx: ApiCtx): Promise<void> {
@@ -155,16 +156,6 @@ async function hostTenant(ctx: ApiCtx): Promise<void> {
   if (!host || host.length > 253) return sendJson(ctx.res, 400, { error: "bad_request", message: "host required" });
   const app = await appHostTenant(ctx, host);
   return sendJson(ctx.res, 200, app ? { tenant: app, app: true } : { tenant: null });
-}
-
-async function workspaceTenant(ctx: ApiCtx): Promise<void> {
-  const handle = (ctx.url.searchParams.get("handle") ?? "").trim().toLowerCase();
-  if (!handle || handle.length > 63)
-    return sendJson(ctx.res, 400, { error: "bad_request", message: "handle required" });
-  const tenant = await ctx.deps.directory?.tenantForAppHandle?.(handle);
-  if (!tenant) return sendJson(ctx.res, 200, { tenant: null });
-  const client = await ctx.deps.directory?.trustedClientFor?.(tenant);
-  return sendJson(ctx.res, 200, { tenant, ...(client ? { trustedClient: client } : {}) });
 }
 
 async function brokerSession(ctx: ApiCtx): Promise<void> {
@@ -182,7 +173,7 @@ async function brokerSession(ctx: ApiCtx): Promise<void> {
   if (ctx.pathname.endsWith("/revoke")) {
     if (ctx.actor?.p.toLowerCase() !== email && !(await authorizeAdmin(ctx, orgScope()))) return;
     await deps.brokerSessions.revoke(email);
-    audit(deps, {
+    audit(ctx, {
       principalId: ctx.actor?.p ?? "admin",
       action: "auth.broker.revoke",
       resource: email,
@@ -206,42 +197,21 @@ async function brokerSession(ctx: ApiCtx): Promise<void> {
 }
 
 async function trustedAdmin(ctx: ApiCtx): Promise<void> {
-  const { deps, res, body } = ctx;
-  if (!boundTenant()) {
+  const { deps, res, tenant } = ctx;
+  if (!tenant) {
     res.writeHead(204);
     return void res.end();
   }
-  const secret = deps.portalIdentitySecret;
-  if (!secret || secret.length < 32 || secret === ctx.secret || !deps.admin || !deps.replayDedupe)
-    return sendJson(res, 503, { error: "not_configured" });
-  const assertion = isObj(body) && typeof body.assertion === "string" ? body.assertion : "";
-  const claims = await verifySignedPayload(assertion, secret);
-  const now = Date.now();
-  if (
-    !isObj(claims) ||
-    claims.purpose !== "trusted-entry-admin" ||
-    claims.org !== orgScope() ||
-    typeof claims.issuer !== "string" ||
-    typeof claims.subject !== "string" ||
-    !claims.subject ||
-    claims.subject.length > 255 ||
-    claims.imp !== undefined ||
-    typeof claims.exp !== "number" ||
-    !Number.isFinite(claims.exp) ||
-    claims.exp <= now ||
-    claims.exp > now + 60_000 ||
-    typeof claims.jti !== "string" ||
-    !/^[a-f0-9-]{36}$/.test(claims.jti)
-  )
-    return sendJson(res, 403, { error: "invalid_assertion" });
-  const principalId = `oidc:${createHash("sha256").update(claims.issuer).digest("hex")}:${Buffer.from(claims.subject).toString("base64url")}`;
+  const claims = await trustedAssertion(ctx, "trusted-entry-admin");
+  if (!claims || !deps.admin || !deps.replayDedupe) return;
+  const principalId = trustedSubjectPrincipal(claims.issuer, claims.subject);
   if (!(await activePrincipal(deps, principalId))) return sendJson(res, 403, { error: "inactive_principal" });
   if (!(await deps.replayDedupe.claim(`trusted-admin:${claims.jti}`, claims.exp)))
     return sendJson(res, 409, { error: "assertion_already_used" });
   try {
-    const { grant, created } = await deps.admin.provisionTrustedEntry(claims.issuer, claims.subject);
+    const { grant, created } = await deps.admin.provisionTrustedEntry(tenant, claims.issuer, claims.subject);
     if (created)
-      audit(deps, {
+      audit(ctx, {
         principalId: grant.grantedBy!,
         action: "grant.create",
         resource: `${grant.principalId}/org_admin`,
@@ -255,6 +225,86 @@ async function trustedAdmin(ctx: ApiCtx): Promise<void> {
   }
 }
 
+interface TrustedAssertion extends Record<string, unknown> {
+  issuer: string;
+  subject: string;
+  exp: number;
+  jti: string;
+}
+
+function trustedAssertionSecret(ctx: ApiCtx): string | undefined {
+  const secret = ctx.deps.portalIdentitySecret;
+  return secret && secret.length >= 32 && secret !== ctx.secret && ctx.deps.admin && ctx.deps.replayDedupe
+    ? secret
+    : undefined;
+}
+
+async function trustedAssertion(ctx: ApiCtx, purpose: string): Promise<TrustedAssertion | null> {
+  const { res, body } = ctx;
+  const secret = trustedAssertionSecret(ctx);
+  if (!secret) {
+    sendJson(res, 503, { error: "not_configured" });
+    return null;
+  }
+  const assertion = isObj(body) && typeof body.assertion === "string" ? body.assertion : "";
+  const claims = await verifySignedPayload(assertion, secret);
+  const now = Date.now();
+  if (
+    !isObj(claims) ||
+    claims.purpose !== purpose ||
+    claims.org !== orgScope() ||
+    typeof claims.issuer !== "string" ||
+    typeof claims.subject !== "string" ||
+    !claims.subject ||
+    claims.subject.length > 255 ||
+    claims.imp !== undefined ||
+    typeof claims.exp !== "number" ||
+    !Number.isFinite(claims.exp) ||
+    claims.exp <= now ||
+    claims.exp > now + 60_000 ||
+    typeof claims.jti !== "string" ||
+    !/^[a-f0-9-]{36}$/.test(claims.jti)
+  ) {
+    sendJson(res, 403, { error: "invalid_assertion" });
+    return null;
+  }
+  return claims as TrustedAssertion;
+}
+
+async function selfServeWorkspace(ctx: ApiCtx): Promise<void> {
+  const { deps, res } = ctx;
+  const claims = await trustedAssertion(ctx, "trusted-self-serve");
+  if (!claims || !deps.admin || !deps.replayDedupe) return;
+  if (!deps.selfServe)
+    return sendJson(res, 403, { error: "self_serve_failed", message: "self-serve workspaces are not available" });
+  const org = externalOrgSchema.safeParse(claims.externalOrg);
+  const email = claims.email;
+  if (!org.success || (email !== null && (typeof email !== "string" || !validEmail(email))))
+    return sendJson(res, 403, { error: "invalid_assertion" });
+  if (!(await deps.replayDedupe.claim(`trusted-self-serve:${claims.jti}`, claims.exp)))
+    return sendJson(res, 409, { error: "assertion_already_used" });
+  try {
+    const admin = deps.admin;
+    const { tenant, created } = await deps.selfServe.workspace(claims.issuer, claims.subject, org.data);
+    await withTenant(tenant, async (bound) => {
+      const by = { principalId: `trusted-oidc-self-serve:${claims.issuer}`, scopeLabel: orgScope() };
+      if (created) audit({ deps, tenant: bound }, { ...by, action: "tenant.self_serve.create", resource: tenant });
+      const { grant, granted } = await admin.provisionSelfServe(bound, claims.issuer, claims.subject, email);
+      const event = { principalId: grant.grantedBy!, scopeLabel: grant.scopeId };
+      if (granted)
+        audit(
+          { deps, tenant: bound },
+          { ...event, action: "grant.create", resource: `${grant.principalId}/org_admin` },
+        );
+    });
+    return sendJson(res, 200, { tenant, created });
+  } catch (error) {
+    if (error instanceof AdminError)
+      return sendJson(res, error.status, { error: "self_serve_failed", message: error.message });
+    throw error;
+  }
+}
+
 async function redeemInvitation(ctx: ApiCtx): Promise<void> {
   const { deps, res, body } = ctx;
   if (!deps.portalIdentitySecret || !deps.replayDedupe || !deps.identity || !deps.portalUrl)
@@ -264,7 +314,7 @@ async function redeemInvitation(ctx: ApiCtx): Promise<void> {
   const now = Date.now();
   if (
     !isObj(claims) ||
-    claims.purpose !== "teammate-invite" ||
+    claims.purpose !== "invite" ||
     claims.org !== orgScope(deps) ||
     claims.aud !== trimTrailingSlashes(deps.portalUrl) ||
     typeof claims.email !== "string" ||
@@ -284,16 +334,15 @@ async function redeemInvitation(ctx: ApiCtx): Promise<void> {
   const member = deps.identity.externalMember(claims.email);
   if (
     !member ||
-    member.kind !== "teammate" ||
     !member.inviteId ||
     member.inviteId !== claims.inviteId ||
     !externalMemberActive(member) ||
     deps.identity.classify(claims.email).type !== "internal"
   )
     return sendJson(res, 403, { error: "invitation_revoked" });
-  if (!(await deps.replayDedupe.claim(`teammate-invite:${claims.jti}`, claims.exp)))
+  if (!(await deps.replayDedupe.claim(`invite:${claims.jti}`, claims.exp)))
     return sendJson(res, 400, { error: "invitation_used" });
-  audit(deps, {
+  audit(ctx, {
     principalId: claims.email,
     action: "user.invite.redeem",
     resource: claims.email,
@@ -311,6 +360,14 @@ export const authBrokerRoutes: ReadonlyArray<Route<ApiCtx>> = [
     auth: "source",
     tenant: "optional",
     handle: trustedAdmin,
+  },
+  {
+    method: "POST",
+    path: "/v1/auth/broker/self-serve",
+    actor: "system",
+    auth: "source",
+    tenant: "none",
+    handle: selfServeWorkspace,
   },
   {
     method: "POST",
@@ -354,5 +411,4 @@ export const authBrokerRoutes: ReadonlyArray<Route<ApiCtx>> = [
     handle: principalTenants,
   },
   { method: "GET", path: "/v1/auth/broker/host-tenant", auth: "source", tenant: "none", handle: hostTenant },
-  { method: "GET", path: "/v1/auth/broker/workspace", auth: "source", tenant: "none", handle: workspaceTenant },
 ];

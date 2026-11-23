@@ -78,7 +78,6 @@ export interface Config extends SandboxSettings, DeploySettings {
   modelId?: string;
   codexAuthCredential?: string;
   claudeAuthCredential?: string;
-  detectModelId?: string;
   titleModelId?: string;
   judgeModelId?: string;
   anthropicApiKey?: string;
@@ -91,6 +90,8 @@ export interface Config extends SandboxSettings, DeploySettings {
   captureLlmRequests: boolean;
   adminGrants?: string;
   trustedOidcAdminIssuer?: string;
+  trustedOidcAdminRole?: "org_admin" | "owner";
+  workspaceProvisionerUrl?: string;
   emailAuthPrincipals?: string[];
   emailAuthDomain?: string;
   resendApiKey?: string;
@@ -98,7 +99,6 @@ export interface Config extends SandboxSettings, DeploySettings {
   budgetUsdPerWindow?: number;
   orgBudgetUsdPerWindow?: number;
   budgetWindowMs: number;
-  maxContextTokens?: number;
   execTimeoutDefaultMs: number;
   execTimeoutMaxMs: number;
   turnWallClockMs: number;
@@ -122,7 +122,7 @@ export interface Config extends SandboxSettings, DeploySettings {
   requireSignedPortalIdentity?: boolean;
   connectorSecretKey?: string;
   slackEventsPort?: number;
-  partnerChat?: { url: string; secret: string; label?: string };
+  genericChat?: { url: string; secret: string; label?: string; mark?: string };
   secretsBackend: "env" | "aws";
   secretsPrefix: string;
   apiBaseUrl?: string;
@@ -247,6 +247,13 @@ export const CONFIG_DEFAULTS = {
   processReaperIntervalMs: 30_000,
 } as const;
 
+const SVG_PATH_MAX = 4000;
+const SVG_PATH_CHARS = new Set("MmLlHhVvCcSsQqTtAaZz0123456789.-+eE, \t\n");
+
+function isSvgPathData(value: string): boolean {
+  return value.length <= SVG_PATH_MAX && [...value].every((ch) => SVG_PATH_CHARS.has(ch));
+}
+
 function orgBrandingFromEnv(env: NodeJS.ProcessEnv): Config["brandingDefault"] {
   return sanitizeBranding({
     accent: env.ORG_BRAND_ACCENT,
@@ -333,6 +340,27 @@ export function modelGatewayFromEnv(env: NodeJS.ProcessEnv): ModelGatewayTranspo
     apiKeyHeader,
     models,
   };
+}
+
+const DEPLOYMENT_MODEL_CREDENTIALS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "CLAUDE_AUTH_CREDENTIAL",
+  "CODEX_AUTH_CREDENTIAL",
+] as const;
+
+function workspaceProvisionerUrl(env: NodeJS.ProcessEnv): string {
+  const url = env.WORKSPACE_PROVISIONER_URL!;
+  if (!URL.canParse(url)) throw new Error("WORKSPACE_PROVISIONER_URL must be an absolute URL");
+  if (!isStrongSigningSecret(env.CORE_SIGNING_SECRET))
+    throw new Error("WORKSPACE_PROVISIONER_URL requires CORE_SIGNING_SECRET to sign provisioning requests");
+  const shared = DEPLOYMENT_MODEL_CREDENTIALS.filter((name) => env[name]?.trim());
+  if (shared.length)
+    throw new Error(
+      `WORKSPACE_PROVISIONER_URL cannot be combined with deployment model credentials: ${shared.join(", ")}`,
+    );
+  return url;
 }
 
 function defaultPluginSkillDirs(): string[] {
@@ -489,8 +517,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   );
   const slackEventsPort =
     env.SLACK_EVENTS_MODE?.trim() === "http" ? numEnvStrict("SLACK_EVENTS_PORT", env.SLACK_EVENTS_PORT) : undefined;
-  if (Boolean(env.PARTNER_CHAT_URL?.trim()) !== Boolean(env.PARTNER_CHAT_SECRET?.trim()))
-    throw new Error("PARTNER_CHAT_URL and PARTNER_CHAT_SECRET must be set together");
+  if (Boolean(env.GENERIC_CHAT_URL?.trim()) !== Boolean(env.GENERIC_CHAT_SECRET?.trim()))
+    throw new Error("GENERIC_CHAT_URL and GENERIC_CHAT_SECRET must be set together");
+  const genericChatMark = env.GENERIC_CHAT_MARK?.trim();
+  if (genericChatMark && !isSvgPathData(genericChatMark))
+    throw new Error(`GENERIC_CHAT_MARK must be SVG path data of at most ${SVG_PATH_MAX} characters`);
   if (
     slackEventsPort !== undefined &&
     (!Number.isSafeInteger(slackEventsPort) || slackEventsPort <= 0 || slackEventsPort > 65_535)
@@ -533,7 +564,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(env.PI_MODEL ? { modelId: env.PI_MODEL } : {}),
     ...(codexAuthCredential ? { codexAuthCredential } : {}),
     ...(claudeAuthCredential ? { claudeAuthCredential } : {}),
-    ...(env.PI_DETECT_MODEL ? { detectModelId: env.PI_DETECT_MODEL } : {}),
     ...(env.PI_TITLE_MODEL ? { titleModelId: env.PI_TITLE_MODEL } : {}),
     ...(env.PI_JUDGE_MODEL ? { judgeModelId: env.PI_JUDGE_MODEL } : {}),
     ...(env.ANTHROPIC_API_KEY ? { anthropicApiKey: env.ANTHROPIC_API_KEY } : {}),
@@ -544,6 +574,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(modelGateway ? { modelGateway } : {}),
     ...(brokerCredentials.length ? { brokerCredentials } : {}),
     ...(env.TRUSTED_OIDC_ADMIN_ISSUER ? { trustedOidcAdminIssuer: env.TRUSTED_OIDC_ADMIN_ISSUER } : {}),
+    ...(env.TRUSTED_OIDC_ADMIN_ROLE
+      ? {
+          trustedOidcAdminRole: choiceEnvStrict("TRUSTED_OIDC_ADMIN_ROLE", env.TRUSTED_OIDC_ADMIN_ROLE, [
+            "org_admin",
+            "owner",
+          ] as const),
+        }
+      : {}),
+    ...(env.WORKSPACE_PROVISIONER_URL ? { workspaceProvisionerUrl: workspaceProvisionerUrl(env) } : {}),
     ...(env.ADMIN_GRANTS ? { adminGrants: env.ADMIN_GRANTS } : {}),
     ...(env.AUTH_ALLOWED_EMAILS
       ? {
@@ -565,7 +604,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...optNum(env, "BUDGET_USD_PER_WINDOW", "budgetUsdPerWindow"),
     ...optNum(env, "ORG_BUDGET_USD_PER_WINDOW", "orgBudgetUsdPerWindow"),
     budgetWindowMs: numEnvStrict("BUDGET_WINDOW_MS", env.BUDGET_WINDOW_MS) ?? CONFIG_DEFAULTS.budgetWindowMs,
-    ...optNum(env, "MAX_CONTEXT_TOKENS", "maxContextTokens"),
     execTimeoutDefaultMs:
       (numEnvStrict("EXEC_TIMEOUT_DEFAULT_SEC", env.EXEC_TIMEOUT_DEFAULT_SEC) ??
         CONFIG_DEFAULTS.execTimeoutDefaultSec) * 1000,
@@ -606,12 +644,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     requireSignedPortalIdentity: env.REQUIRE_SIGNED_PORTAL_IDENTITY === "1",
     ...(env.CONNECTOR_SECRET_KEY ? { connectorSecretKey: env.CONNECTOR_SECRET_KEY } : {}),
     ...(slackEventsPort !== undefined ? { slackEventsPort } : {}),
-    ...(env.PARTNER_CHAT_URL?.trim() && env.PARTNER_CHAT_SECRET?.trim()
+    ...(env.GENERIC_CHAT_URL?.trim() && env.GENERIC_CHAT_SECRET?.trim()
       ? {
-          partnerChat: {
-            url: env.PARTNER_CHAT_URL.trim(),
-            secret: env.PARTNER_CHAT_SECRET.trim(),
-            ...(env.PARTNER_CHAT_LABEL?.trim() ? { label: env.PARTNER_CHAT_LABEL.trim() } : {}),
+          genericChat: {
+            url: env.GENERIC_CHAT_URL.trim(),
+            secret: env.GENERIC_CHAT_SECRET.trim(),
+            ...(env.GENERIC_CHAT_LABEL?.trim() ? { label: env.GENERIC_CHAT_LABEL.trim() } : {}),
+            ...(genericChatMark ? { mark: genericChatMark } : {}),
           },
         }
       : {}),

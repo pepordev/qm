@@ -23,7 +23,7 @@ import {
 import { deliveryNote } from "../core/attachments.ts";
 import { goalCancelledNote } from "./goal.ts";
 import { messageRevision, renderMessageRevision } from "../slack/message-revisions.ts";
-import { CONTEXT_SUMMARY_HEADER, INTERRUPTED_TOOL_RESULT, unrecordedToolResult } from "./context-compaction.ts";
+import { contextSummaryHeader, INTERRUPTED_TOOL_RESULT, unrecordedToolResult } from "./context-compaction.ts";
 import { contextSummary } from "../sessions/session-store.ts";
 import { isoFromTs, messageTag } from "../util/message-tag.ts";
 import { isObj } from "../util/objects.ts";
@@ -70,10 +70,11 @@ export interface SeededMessage {
 
 export interface OverheardEntryPayload {
   overheard: true;
-  sourceRole?: "agent";
+  sourceRole?: "agent" | "bot";
   ts: string;
   changeTime?: string;
   name?: string;
+  speakerId?: string;
   text: string;
   files?: string[];
   mentions?: Record<string, string>;
@@ -124,9 +125,10 @@ export function selectOverheardToImport(
     seen.add(m.ts!);
     out.push({
       overheard: true,
-      ...(m.role === "self" ? { sourceRole: "agent" as const } : {}),
+      ...(m.role === "user" ? {} : { sourceRole: m.role === "self" ? ("agent" as const) : ("bot" as const) }),
       ts: m.ts,
       ...(m.name ? { name: m.name } : {}),
+      ...(m.speakerId ? { speakerId: m.speakerId } : {}),
       text,
       ...(m.files?.length ? { files: m.files } : {}),
       ...(m.mentions && Object.keys(m.mentions).length ? { mentions: m.mentions } : {}),
@@ -352,7 +354,7 @@ export function reconstructMessagesFromHistory(
     previous = e;
     const summary = contextSummary(e);
     if (summary) {
-      raw.push(userMsg(`${CONTEXT_SUMMARY_HEADER}\n${summary.text}`, e.createdAt));
+      raw.push(userMsg(`${contextSummaryHeader(summary.throughSeq, e.createdAt)}\n${summary.text}`, e.createdAt));
       continue;
     }
     const step = itemStep(e);
@@ -486,7 +488,7 @@ export function seedPriorTurns(
     const tag =
       t.role === "assistant"
         ? messageTag({ from: "agent", ...(t.name ? { via: t.name } : {}) }, text)
-        : messageTag({ from: "human", ...(t.name ? { author: t.name } : {}) }, text);
+        : messageTag({ from: t.role === "bot" ? "bot" : "human", ...(t.name ? { author: t.name } : {}) }, text);
     reconciled.push({ role: "user", text: tag });
   }
   const merged: SeededMessage[] = [];

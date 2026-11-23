@@ -16,7 +16,7 @@ async function deactivatePrincipal(ctx: ApiCtx): Promise<void> {
   const id = ctx.params.id!;
   if (!id) return sendJson(res, 404, { error: "not_found" });
   await deps.identity.deactivate(id);
-  audit(deps, { principalId: id, action: "principal.deactivate", resource: "principal", scopeLabel: orgScope(deps) });
+  audit(ctx, { principalId: id, action: "principal.deactivate", resource: "principal", scopeLabel: orgScope(deps) });
   return sendJson(res, 200, { ok: true, principalId: id, active: false });
 }
 
@@ -26,7 +26,7 @@ async function reactivatePrincipal(ctx: ApiCtx): Promise<void> {
   const id = ctx.params.id!;
   if (!id) return sendJson(res, 404, { error: "not_found" });
   await deps.identity.reactivate(id);
-  audit(deps, { principalId: id, action: "principal.reactivate", resource: "principal", scopeLabel: orgScope(deps) });
+  audit(ctx, { principalId: id, action: "principal.reactivate", resource: "principal", scopeLabel: orgScope(deps) });
   return sendJson(res, 200, { ok: true, principalId: id, active: true });
 }
 
@@ -70,6 +70,7 @@ async function pushDirectory(ctx: ApiCtx): Promise<void> {
     groupIds?: unknown;
     groupRosterIds?: unknown;
     workspaceUrl?: unknown;
+    appIconUrl?: unknown;
     membersSyncedAt?: unknown;
     channelsSyncedAt?: unknown;
     partialChannels?: unknown;
@@ -101,7 +102,11 @@ async function pushDirectory(ctx: ApiCtx): Promise<void> {
     });
   }
   const workspaceUrl = typeof b.workspaceUrl === "string" ? trimTrailingSlashes(b.workspaceUrl) : "";
-  if (/^https:\/\/[^\s/]+$/.test(workspaceUrl)) await app.setDirectoryWorkspaceUrl(workspaceUrl);
+  if (/^https:\/\/[^\s/]+$/.test(workspaceUrl))
+    await app.setDirectoryWorkspace({
+      workspaceUrl,
+      appIconUrl: typeof b.appIconUrl === "string" ? b.appIconUrl : null,
+    });
   let memberCount: number | undefined;
   if (Array.isArray(b.members)) {
     const members = b.members
@@ -115,7 +120,7 @@ async function pushDirectory(ctx: ApiCtx): Promise<void> {
         type: m.type,
         ...(typeof m.slackId === "string" && m.slackId ? { slackId: m.slackId } : {}),
         ...(typeof m.avatarUrl === "string" && m.avatarUrl.startsWith("https://") ? { avatarUrl: m.avatarUrl } : {}),
-        ...(m.isBot === true ? { isBot: true } : {}),
+        ...(typeof m.isBot === "boolean" ? { isBot: m.isBot } : {}),
       }));
     await app.upsertDirectory(members, numOrUndef(b.membersSyncedAt));
     memberCount = members.length;

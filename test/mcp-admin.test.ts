@@ -75,6 +75,16 @@ test("MCP admin validates and preserves credential scope, without returning secr
   assert.equal((await put({ readOnly: true })).status, 200);
   assert.equal((await put({})).status, 200);
   assert.equal((await store.get("crm"))?.readOnly, true, "an update that omits readOnly keeps it");
+  assert.equal((await put({ enabled: false })).status, 200);
+  assert.equal((await put({})).status, 200);
+  assert.equal((await store.get("crm"))?.enabled, false, "an update that omits enabled keeps it");
+  assert.equal((await put({ enabled: true })).status, 200);
+  const gmail = { toolkit: "gmail", name: "Gmail", connectUrl: "https://host.example/google" };
+  for (const apps of [gmail, [{ ...gmail, connectUrl: "http://host.example/google" }], [{ ...gmail, toolkit: "G M" }]])
+    assert.equal((await put({ apps })).status, 400);
+  assert.equal((await put({ apps: [gmail] })).status, 200);
+  assert.equal((await put({})).status, 200);
+  assert.deepEqual((await store.get("crm"))?.apps, [gmail], "an update that omits apps keeps them");
   const saved = await put({
     credentialScope: "per-user",
     credentialHost: "accounts.example.com",
@@ -104,7 +114,7 @@ test("MCP admin validates and preserves credential scope, without returning secr
   assert.equal((await store.get("crm"))?.approval, undefined);
   assert.equal((await put({ attestActor: true })).status, 400);
   assert.equal(
-    (await put({ catalog: true, attestActor: true })).status,
+    (await put({ catalog: true, attestActor: true, auth: "none" })).status,
     400,
     "an unauthenticated upstream cannot trust the actor",
   );
@@ -144,6 +154,29 @@ test("MCP admin validates and preserves credential scope, without returning secr
     [undefined, undefined],
     "turning attestation off drops its audience",
   );
+  const kept = { url: "https://tools.example.com/mcp", tools: [{ name: "lookup", description: "", inputSchema: {} }] };
+  const seeds = [
+    { id: "bearer", auth: "bearer", bearerToken: "s", ...kept },
+    { id: "client", auth: "client-credentials", clientId: "i", clientSecret: "s", ...kept },
+    {
+      id: "oauth",
+      auth: "oauth-user",
+      credentialScope: "per-user",
+      credentialHost: "tools.example.com",
+      clientId: "i",
+      oauthAuthorizeUrl: "https://id.example.com/a",
+      oauthTokenUrl: "https://id.example.com/t",
+      ...kept,
+    },
+  ];
+  for (const seed of seeds) {
+    const record = { name: "N", about: "A", credentialScope: "shared", readOnly: false, enabled: true, ...seed };
+    await store.put({ ...record, updatedAt: 0, updatedBy: "a" } as McpServer);
+    const edit = { method: "PUT", headers: ADMIN, body: JSON.stringify({ validate: false, readOnly: false }) };
+    assert.equal((await fetch(url.replace(/crm$/, seed.id), edit)).status, 200);
+    const after: Record<string, unknown> = { ...(await store.get(seed.id)) };
+    assert.deepEqual(Object.fromEntries(Object.keys(record).map((k) => [k, after[k]])), record);
+  }
 });
 
 test("production wiring never uses operator fallback tokens for per-user MCP calls and refuses private MCP addresses", async (t) => {
@@ -346,8 +379,6 @@ test("MCP admin registers QM dynamically, reuses the client, re-registers for a 
     auditLog: built.auditLog,
     mcpServers: store,
     publicUrl: "https://qm.example/",
-    // Core refuses loopback and plain HTTP for OAuth endpoints, so the test issuer is addressed as
-    // https://issuer.test and the injected fetch routes that host to the local server.
     mcpOAuthFetch: (url, init) => {
       const target = new URL(url);
       if (target.hostname !== ISSUER_HOST) return Promise.resolve(new Response(null, { status: 404 }));

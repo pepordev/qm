@@ -17,7 +17,6 @@ import {
   api,
   ApiError,
   editQueuedRun,
-  approvalBlocksComposer,
   MAX_ATTACHMENT_BYTES,
   MAX_FILES_PER_MESSAGE,
   mintSendKey,
@@ -56,7 +55,6 @@ import { clearDraft, newChatDraftKey, saveDraft } from "./drafts";
 import { tip } from "./tooltip";
 import { isCompactLayout } from "./viewport";
 import {
-  LOADOUT_CAP,
   isUltrafastModel,
   presetModelId,
   ultrafastChoice,
@@ -70,6 +68,7 @@ import {
 } from "./composer-loadout";
 
 import { createModelPicker } from "./model-picker";
+import { nextPromptSuggestion } from "./next-prompt";
 
 export type ComposerMenu = "effort" | "model" | "settings" | "loadout";
 
@@ -107,9 +106,8 @@ if (typeof window !== "undefined") {
   });
 }
 
-function rememberThreadPick(threadRef: string, value: ModelOptionValue): void {
+export function rememberThreadPick(threadRef: string, value: ModelOptionValue): void {
   const merged = loadThreadPicks();
-  for (const [ref, pick] of threadModelPicks) if (!merged.has(ref)) merged.set(ref, pick);
   merged.delete(threadRef);
   merged.set(threadRef, value);
   while (merged.size > THREAD_PICKS_CAP) merged.delete(merged.keys().next().value as string);
@@ -552,15 +550,16 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       </div>`;
     }
     const approvalPauses = ctx.chat.activePendingApprovals();
-    const blockingPauses = approvalPauses.filter(approvalBlocksComposer);
     const runtimePending = activeRuntimeConfig === null;
-    const inputBlocked = runtimePending || ctx.chat.state.resolvingApprovals.size > 0 || blockingPauses.length > 0;
+    const inputBlocked = runtimePending || ctx.chat.state.resolvingApprovals.size > 0;
     const attachingDisabled = inputBlocked;
     let placeholder =
       options.placeholder ??
       (appEditSlug(ctx.chat.state.threadRef, appState.me?.user) ? "Describe a change…" : "Ask anything");
     if (inputBlocked) placeholder = runtimePending ? "Loading runtime…" : "Approve or deny to continue";
     else if (agent.state.isStreaming) placeholder = "Queue a message for after this turn…";
+    suggestedNext = inputBlocked ? null : nextPromptFor(agent);
+    if (suggestedNext) placeholder = suggestedNext;
     let composerNotice: TemplateResult | typeof nothing = nothing;
     if (composerState.processingFiles) {
       composerNotice = html`<div class="composer-note">Preparing files...</div>`;
@@ -677,18 +676,14 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
             : nothing
         }
         ${approvalPauses.length ? composerApprovalPanel(approvalPauses) : nothing}
-        ${
-          blockingPauses.length
-            ? nothing
-            : composerInput({
-                value: composerState.draft,
-                placeholder,
-                disabled: inputBlocked,
-                onInput: (e) => onDraftInput(e, agent),
-                onKeydown: (e) => onComposerKeydown(e, agent),
-                onPaste: (e) => void onComposerPaste(e, agent),
-              })
-        }
+        ${composerInput({
+          value: composerState.draft,
+          placeholder,
+          disabled: inputBlocked,
+          onInput: (e) => onDraftInput(e, agent),
+          onKeydown: (e) => onComposerKeydown(e, agent),
+          onPaste: (e) => void onComposerPaste(e, agent),
+        })}
         <div class="composer-toolbar">
           <div class="composer-left">
             <input
@@ -1044,6 +1039,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         saveLoadout(entries, loadoutKey);
       },
       add: addLoadoutEntry,
+      removesSelected: true,
     },
     activeEntry: activeLoadoutEntry,
     apply: applyLoadout,
@@ -1123,8 +1119,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function addLoadoutEntry(option: ModelOption, agent: Agent): void {
-    const current = currentModelOption();
-    if (!current || seededLoadout(current).length >= LOADOUT_CAP) return;
+    if (!currentModelOption()) return;
     applyLoadout({ value: option.value, effort: defaultEffortForModel(option.model), fast: false }, agent);
     composerState.menuQuery = "";
   }
@@ -1193,19 +1188,35 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   let pendingComposerFocus = false;
+  let suggestedNext: string | null = null;
+
+  function nextPromptFor(agent: Agent): string | null {
+    const sessionId = ctx.chat.state.sessionId;
+    const messages = agent.state.messages;
+    const last = messages.at(-1);
+    if (!sessionId || options.prepareSubmit || last?.role !== "assistant" || composerState.attachments.length)
+      return null;
+    if (agent.state.isStreaming || ctx.chat.hasLiveRun()) return null;
+    const replyKey = `${messages.length}:${(last as { ts?: string }).ts ?? ""}`;
+    return nextPromptSuggestion(sessionId, replyKey, () => {
+      if (agent === ctx.chat.state.agent && !composerState.draft) ctx.chat.drawActiveChat(agent);
+    });
+  }
 
   function focusComposerEnd(): void {
-    requestAnimationFrame(() => {
+    const focus = () => {
       const ta = ctx.chat.state.host?.querySelector<HTMLTextAreaElement>(".composer-input");
-      if (!ta) return;
+      if (!ta) return false;
       if (ta.disabled) {
         pendingComposerFocus = true;
-        return;
+        return true;
       }
       pendingComposerFocus = false;
       ta.focus({ preventScroll: true });
       ta.setSelectionRange(ta.value.length, ta.value.length);
-    });
+      return true;
+    };
+    if (!focus()) requestAnimationFrame(focus);
   }
 
   function closeSlashMenu(agent: Agent): void {
@@ -1291,14 +1302,16 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function composerCanSend(): boolean {
+    return Boolean(composerState.draft.trim() || composerState.attachments.length) && readyToSend();
+  }
+
+  function readyToSend(): boolean {
     if (!currentModelOption()) return false;
     return (
-      Boolean(composerState.draft.trim() || composerState.attachments.length) &&
       !composerState.processingFiles &&
       !submitting &&
       getRuntimeConfig(scopeKey()) !== null &&
-      ctx.chat.state.resolvingApprovals.size === 0 &&
-      !ctx.chat.hasUnresolvedApproval()
+      ctx.chat.state.resolvingApprovals.size === 0
     );
   }
 
@@ -1322,9 +1335,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function onComposerKeydown(e: KeyboardEvent, agent: Agent): void {
-    // During IME composition (Japanese/Chinese/Korean), Enter confirms the
-    // conversion — it must never send. Safari reports composition Enter with
-    // keyCode 229 and may fire after compositionend, so check both.
     if (e.isComposing || e.keyCode === 229) return;
     const slash = currentSlashMenu();
     if (slash.open) {
@@ -1352,6 +1362,10 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         e.preventDefault();
         return;
       }
+    }
+    if (e.key === "Tab" && !e.shiftKey && !composerState.draft && suggestedNext) {
+      e.preventDefault();
+      return fillSuggestedPrompt(suggestedNext, agent);
     }
     if (e.key !== "Enter" || e.shiftKey) return;
     e.preventDefault();
@@ -1641,18 +1655,33 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       }
       return;
     }
-    if (ctx.chat.state.threadRef) {
-      bumpSessionActivity(ctx.chat.state.threadRef);
-      ctx.chat.state.pendingSend = ctx.chat.state.threadRef;
-      renderList();
-    }
     const attachments = composerState.attachments;
-    const sentFromThread = ctx.chat.state.threadRef;
-    ctx.chat.notePendingSessionOnSend();
+    const sentFromThread = beginSend();
     clearActiveDraft();
     resetComposer();
     ctx.chat.drawActiveChat(agent);
     clearComposerDom(agent);
+    await deliver(agent, sentFromThread, text, draft, attachments);
+  }
+
+  function beginSend(): string | null {
+    const sentFromThread = ctx.chat.state.threadRef;
+    if (sentFromThread) {
+      bumpSessionActivity(sentFromThread);
+      ctx.chat.state.pendingSend = sentFromThread;
+      renderList();
+    }
+    ctx.chat.notePendingSessionOnSend();
+    return sentFromThread;
+  }
+
+  async function deliver(
+    agent: Agent,
+    sentFromThread: string | null,
+    text: string,
+    draft: string,
+    attachments: Attachment[],
+  ): Promise<void> {
     try {
       if (ctx.chat.state.normalStreamFn) agent.streamFn = ctx.chat.state.normalStreamFn;
       ctx.chat.scrollToBottom();
@@ -1739,8 +1768,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     }
     const text = data.getData("text/plain");
     if (text.length <= LARGE_PASTE_CHARS) return;
-    if (ctx.chat.hasUnresolvedApproval() || ctx.chat.state.resolvingApprovals.size > 0 || composerState.processingFiles)
-      return;
+    if (ctx.chat.state.resolvingApprovals.size > 0 || composerState.processingFiles) return;
     if (composerState.attachments.length >= MAX_FILES_PER_MESSAGE) return;
     e.preventDefault();
     const names = new Set(composerState.attachments.map((a) => a.fileName));
@@ -1840,12 +1868,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   async function addFiles(files: File[], agent: Agent, folders: DropEntryLike[] = []): Promise<void> {
-    if (
-      (!files.length && !folders.length) ||
-      ctx.chat.hasUnresolvedApproval() ||
-      ctx.chat.state.resolvingApprovals.size > 0
-    )
-      return;
+    if ((!files.length && !folders.length) || ctx.chat.state.resolvingApprovals.size > 0) return;
     if (composerState.processingFiles) {
       composerState.error = "Still preparing the previous drop. Try again in a moment.";
       ctx.chat.drawActiveChat(agent);
@@ -1906,7 +1929,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function pickFiles(): void {
-    if (ctx.chat.hasUnresolvedApproval() || ctx.chat.state.resolvingApprovals.size > 0) return;
+    if (ctx.chat.state.resolvingApprovals.size > 0) return;
     ctx.chat.state.host?.querySelector<HTMLInputElement>(".file-input")?.click();
   }
 
@@ -1991,7 +2014,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   function toggleFastMode(agent: Agent): void {
     const selected = currentModelOption();
-    if (ctx.chat.hasUnresolvedApproval() || ctx.chat.state.resolvingApprovals.size > 0) return;
+    if (ctx.chat.state.resolvingApprovals.size > 0) return;
     if (selected && isUltrafastModel(selected.model.id)) {
       const target = ultrafastChoice(getModelOptions(scopeKey()), selected);
       if (target) applyLoadout({ ...activeLoadoutEntry(selected), value: target.value, fast: true }, agent);
@@ -2086,13 +2109,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       remove = false,
     ): Promise<boolean> => {
       const agent = ctx.chat.state.agent;
-      if (
-        !agent ||
-        composerState.processingFiles ||
-        ctx.chat.hasUnresolvedApproval() ||
-        ctx.chat.state.resolvingApprovals.size > 0
-      )
-        return false;
+      if (!agent || composerState.processingFiles || ctx.chat.state.resolvingApprovals.size > 0) return false;
       const prefix = `annotation_${annotationId}_`;
       const retained = composerState.attachments.filter((attachment) => !attachment.id.startsWith(prefix));
       if (remove) {
@@ -2144,6 +2161,19 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         return;
       fillSuggestedPrompt(prompt, agent);
       await sendPrompt(agent);
+    },
+    readyToSend: () => !options.prepareSubmit && readyToSend(),
+    sendText: async (text: string, agent: Agent): Promise<void> => {
+      if (agent !== ctx.chat.state.agent || agent.state.isStreaming || options.prepareSubmit || !readyToSend()) return;
+      pendingSubmissions++;
+      try {
+        const sentFromThread = beginSend();
+        ctx.chat.drawActiveChat(agent);
+        await deliver(agent, sentFromThread, text, text, []);
+      } finally {
+        pendingSubmissions--;
+        if (disposed && !pendingSubmissions) window.removeEventListener("qm:prepare-update", preventUnsafeUpdate);
+      }
     },
     resizeComposer,
     currentModelOption,

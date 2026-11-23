@@ -14,14 +14,18 @@ import {
   type MaterializedCred,
   type PublicServiceCredential,
 } from "../../credentials/keychain.ts";
+import { parseRef } from "../../acl/resource-ref.ts";
 import { samePerson } from "../../directory/person.ts";
+import { entitledOrgWide, entitledScopes } from "../../resolution/context-filter.ts";
 import { isOpenScopeMember } from "../../resolution/sharing-access.ts";
 import type { IsCurrentSharedScopeMember } from "../../resolution/scope-membership.ts";
 import type { CommandCredential } from "../../tools/primitives.ts";
 import { personalScope, type ScopeId } from "../../types.ts";
 import type { OrchestratorDeps, OrchestratorInput } from "./types.ts";
+import type { Tenant } from "../../tenants/context.ts";
 
 export interface CredentialCatalogTurn {
+  tenant: Tenant;
   deps: OrchestratorDeps;
   input: OrchestratorInput;
   actor: OrchestratorInput["actor"];
@@ -67,9 +71,11 @@ export async function createCredentialCatalog(turn: CredentialCatalogTurn) {
     orgWideAudience,
   } = turn;
   const brokeredTools = external ? [] : (deps.brokeredTools ?? []);
+  const actorKeychain = input.botActor !== true;
   const openSpeakerKeychain =
     liveAuthorTurn && conversation.kind !== "dm" && sharingSources.includes(personalScope(actor.id));
   const openAutomationKeychain =
+    actorKeychain &&
     !external &&
     input.origin.kind === "automation" &&
     input.origin.useOwnerKeychain === true &&
@@ -81,7 +87,8 @@ export async function createCredentialCatalog(turn: CredentialCatalogTurn) {
       config: deps.config,
       isCurrentSharedScopeMember: deps.isCurrentSharedScopeMember,
     }));
-  const ownCredentialsAllowed = scopeId === personalScope(actor.id) || openSpeakerKeychain || openAutomationKeychain;
+  const ownCredentialsAllowed =
+    (actorKeychain && scopeId === personalScope(actor.id)) || openSpeakerKeychain || openAutomationKeychain;
   const sharedScope =
     !external &&
     (scopeId !== personalScope(actor.id) ||
@@ -109,24 +116,26 @@ export async function createCredentialCatalog(turn: CredentialCatalogTurn) {
   };
   const resolvedCredential = (materialized: MaterializedCred, writeback: boolean) => {
     if (materialized.kind === "env") return { env: materialized.env };
+    const live = liveAuthorTurn ? { live: true } : {};
     return {
       env: [],
       files: {
         files: materialized.files,
-        save: (files: CredentialFile[]) => deps.keychain!.updateFiles({ ...materialized, writeback }, files),
+        save: (files: CredentialFile[]) => deps.keychain!.updateFiles({ ...materialized, writeback, ...live }, files),
         source: {
           credentialId: materialized.credentialId,
           ownerId: materialized.ownerId,
           service: materialized.service,
           ...(materialized.grantId ? { grantId: materialized.grantId } : {}),
           writeback,
+          ...live,
         },
       },
     };
   };
   const placeCredential = (credential: CommandCredential): CommandCredential => ({
     ...credential,
-    scratchOnly: sharedScope && credential.scratchOnly !== false,
+    scratchOnly: credential.scratchOnly ?? sharedScope,
   });
   const addCredentialToCatalog = (
     credential: CommandCredential,
@@ -194,6 +203,7 @@ export async function registerKeychainCredentials(
     addCredential(
       {
         handle: credentialHandle(credential),
+        ...(credential.kind === "file" ? { scratchOnly: true } : {}),
         resolve: async () => {
           const prepared = await keychain.prepareMaterialize(grant.id, grantScope, actor.id);
           return {
@@ -215,6 +225,7 @@ export async function registerKeychainCredentials(
       addCredential(
         {
           handle: credentialHandle(credential),
+          ...(credential.kind === "file" ? { scratchOnly: true } : {}),
           resolve: async () => {
             await authorizeOwnerCredentials();
             return resolvedCredential(
@@ -382,7 +393,7 @@ export async function registerServiceCredentials(
 }
 
 export function registerBrokeredTools(catalog: CredentialCatalog): void {
-  const { deps, actor, scopeId, strictReadOnly, brokeredTools, addCredentialToCatalog } = catalog;
+  const { tenant, deps, actor, scopeId, strictReadOnly, brokeredTools, addCredentialToCatalog } = catalog;
   if (!strictReadOnly && actor.type === "internal") {
     for (const tool of brokeredTools) {
       const broker = deps.layerBrokerFor?.(tool);
@@ -395,7 +406,7 @@ export function registerBrokeredTools(catalog: CredentialCatalog): void {
             try {
               aws = await broker.credsForActor(actor.id);
             } catch {
-              deps.credentialUsage?.record({
+              deps.credentialUsage?.record(tenant, {
                 slug: tool.service,
                 host: "sts.amazonaws.com",
                 status: "unavailable",
@@ -404,7 +415,7 @@ export function registerBrokeredTools(catalog: CredentialCatalog): void {
               });
               throw new Error(`Could not vend credentials for ${tool.service}`);
             }
-            deps.credentialUsage?.record({
+            deps.credentialUsage?.record(tenant, {
               slug: tool.service,
               host: "sts.amazonaws.com",
               status: "vended",
@@ -430,4 +441,51 @@ export function registerBrokeredTools(catalog: CredentialCatalog): void {
       );
     }
   }
+}
+
+export async function loadServiceCredentialGrants(turn: {
+  tenant: Tenant;
+  deps: OrchestratorDeps;
+  conversation: OrchestratorInput["conversation"];
+  scopeId: ScopeId;
+  resolution: CredentialCatalogTurn["resolution"];
+  strictReadOnly: boolean;
+  serviceAllowed: (slug: string) => boolean;
+}) {
+  const { tenant, deps, conversation, scopeId, resolution, strictReadOnly, serviceAllowed } = turn;
+  const orgServiceCreds =
+    !strictReadOnly && deps.serviceCreds ? await deps.serviceCreds.listServiceCredentials(resolution.orgScopeId) : [];
+  const aclGrantedServiceCredSlugs = async (): Promise<Set<string>> =>
+    new Set(
+      (
+        await deps.acl.grantsOfKind(
+          tenant,
+          "service-cred",
+          conversation.audience,
+          scopeId,
+          resolution.orgScopeId,
+          entitledScopes(false),
+        )
+      ).map((g) => parseRef(g.ref).id),
+    );
+  const orgWideAudience = entitledOrgWide(conversation.audience, scopeId, resolution.orgScopeId);
+  const grantedServiceCredSlugs = async (records: readonly PublicServiceCredential[]): Promise<Set<string>> => {
+    const granted = await aclGrantedServiceCredSlugs();
+    if (orgWideAudience) for (const record of records) if (record.source === "deployment") granted.add(record.slug);
+    return granted;
+  };
+  const serviceCredRecords: PublicServiceCredential[] = orgServiceCreds.filter((record) => serviceAllowed(record.slug));
+  let grantedCredSlugs = new Set<string>();
+  if (serviceCredRecords.length > 0) grantedCredSlugs = await grantedServiceCredSlugs(serviceCredRecords);
+  const appConnections = serviceCredRecords.some(
+    (cred) => isBackendCredential(cred) && cred.enabled && cred.hasSecret && grantedCredSlugs.has(cred.slug),
+  );
+  return {
+    aclGrantedServiceCredSlugs,
+    orgWideAudience,
+    grantedServiceCredSlugs,
+    serviceCredRecords,
+    grantedCredSlugs,
+    appConnections,
+  };
 }

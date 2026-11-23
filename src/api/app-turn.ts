@@ -32,8 +32,8 @@ import { isTerminal, leaseLapsed } from "../runs/run-store.ts";
 import type { SessionStateEvent } from "../runs/session-state-bus.ts";
 import { turnRuntimePurpose } from "../core/turn-options.ts";
 import { turnModelOptions } from "../agent/runtime-choice.ts";
-import { samePerson } from "../directory/person.ts";
-import { swallowAs } from "../util/errors.ts";
+import { canonicalPerson, personIds, samePerson } from "../directory/person.ts";
+import { reportFailureAs, swallowAs } from "../util/errors.ts";
 import { APPROVAL_DECISION_SIGNAL_TEXT, executesOnApprove } from "../core/orchestrator/approvals.ts";
 import { sleep } from "../util/async.ts";
 
@@ -146,9 +146,6 @@ export function createTurnMethods(
     return deps.advisoryLock.withLock("session-tree-admission", stop);
   }
   const stopRun = (run: Run, tree: boolean, botRunsOnly = false) => stopThread(run.sessionId, run, tree, botRunsOnly);
-  // A Slack channel linked as a project's home: new threads (and threads that already live in the
-  // project) run in the project's group scope. Threads that started in the channel stay there, and
-  // automations owned by the channel itself (not the ambient worker) keep the channel scope.
   async function channelHomeProjectRef(req: TurnRequest, thread: Session | null): Promise<string | undefined> {
     const { kind, channelRef } = req.conversation;
     if (kind !== "channel" || !channelRef || !deps.projects) return undefined;
@@ -177,6 +174,17 @@ export function createTurnMethods(
         return people.map((p) => (names.has(p.id) ? { ...p, displayName: names.get(p.id)! } : p));
       };
       const [actor] = (await withStoredNames([deps.identity.resolve(req.actor)])) as [Principal];
+      const signIn = req.actor.externalId;
+      if (
+        personIds(signIn).length > 1 &&
+        (req.actor.isBot || (await deps.users?.botSignIns([signIn, canonicalPerson(signIn)]))?.length)
+      )
+        return {
+          status: "refused",
+          refusalKind: "linked_bot",
+          reason:
+            "I can't run this: a sign-in in this principal link is marked as a bot or app, and a bot can't act as a person. An org admin can delete the link (docs/principal-links.md).",
+        };
       if (!deps.identity.isInternal(actor)) {
         return {
           status: "refused",
@@ -189,8 +197,6 @@ export function createTurnMethods(
       const homeProjectRef = await channelHomeProjectRef(req, channelThread);
       const scopeConversation = { ...req.conversation, ...(homeProjectRef ? { projectRef: homeProjectRef } : {}) };
       const turnScope = conversationScope(scopeConversation, actor.id);
-      // A thread that lives in a project (its channel was the project's home) never falls back to
-      // the channel scope, e.g. after an unlink. Other scope mismatches keep upstream behaviour.
       const threadScope = channelThread ? parseScopeId(channelThread.scopeId) : undefined;
       if (
         channelThread &&
@@ -335,7 +341,6 @@ export function createTurnMethods(
           ? { delegatingRunId: approvedRequest.delegatingRunId }
           : {}),
         ...(req.deliveryTarget ? { deliveryTarget: req.deliveryTarget } : {}),
-        ...(req.deliveryWebhook ? { deliveryWebhook: req.deliveryWebhook } : {}),
         ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
         ...(req.deliveryCandidates?.length ? { deliveryCandidates: req.deliveryCandidates } : {}),
         actor,
@@ -364,7 +369,6 @@ export function createTurnMethods(
           : {}),
         ...(req.skipMemory ? { skipMemory: true } : {}),
         ...(req.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
-        ...(req.unattendedGrants?.length ? { unattendedGrants: req.unattendedGrants } : {}),
         ...(req.cronScript && origin.kind === "automation" ? { cronScript: req.cronScript } : {}),
         ...(req.infrequentCron && origin.kind === "automation" ? { infrequentCron: true } : {}),
         ...(req.personaId && origin.kind === "automation" && req.surface === "cron"
@@ -376,6 +380,7 @@ export function createTurnMethods(
         desktopClientId: desktopClientForTurn({ ...req, origin }),
         ...(req.clientSurface ? { clientSurface: req.clientSurface } : {}),
         ...(req.envelopeWrapped ? { envelopeWrapped: true } : {}),
+        ...(req.liveReplies ? { liveReplies: true } : {}),
         ...(typeof req.displayText === "string" && req.displayText ? { displayText: req.displayText } : {}),
         ...(req.addressed || origin.kind === "human" ? { addressed: true } : {}),
         ...(typeof req.turnWallClockMs === "number" ? { turnWallClockMs: req.turnWallClockMs } : {}),
@@ -395,30 +400,27 @@ export function createTurnMethods(
         }
       }
       const sealedByApproval = async (): Promise<TurnResult | undefined> => {
+        const approval = req.approval;
+        if (!approval) return undefined;
         const blocked = await pendingApprovalResultForThread(conversation.threadRef, actor.id, { alwaysBlock: true });
-        if (blocked) {
-          const record = req.approval ? await deps.approvals?.get(req.approval.requestId) : undefined;
-          const blockedSession = blocked.sessionId ? await deps.sessions.get(blocked.sessionId) : null;
-          let cause: Awaited<ReturnType<typeof approvalResumable>> | "no_session" | "nonblocking" = blockedSession
-            ? await approvalResumable(blockedSession, actor.id, record)
-            : "no_session";
-          if (cause === "ok" && record?.blocksInput === false) cause = "nonblocking";
-          if (cause !== "ok") {
-            if (req.approval) {
-              deps.auditLog.record({
-                at: Date.now(),
-                principalId: actor.id,
-                action: `command_approval.${req.approval.approved ? "approve" : "deny"}`,
-                resource: req.approval.requestId,
-                scopeLabel: blockedSession?.scopeId ?? conversation.threadRef,
-                status: "refused",
-                detail: JSON.stringify({ approvalOutcome: "sealed_thread", cause }),
-              });
-            }
-            return blocked;
-          }
-        }
-        return undefined;
+        if (!blocked) return undefined;
+        const record = await deps.approvals?.get(approval.requestId);
+        const blockedSession = blocked.sessionId ? await deps.sessions.get(blocked.sessionId) : null;
+        let cause: Awaited<ReturnType<typeof approvalResumable>> | "no_session" | "nonblocking" = blockedSession
+          ? await approvalResumable(blockedSession, actor.id, record)
+          : "no_session";
+        if (cause === "ok" && record?.blocksInput === false) cause = "nonblocking";
+        if (cause === "ok") return undefined;
+        h.recordAudit({
+          at: Date.now(),
+          principalId: actor.id,
+          action: `command_approval.${approval.approved ? "approve" : "deny"}`,
+          resource: approval.requestId,
+          scopeLabel: blockedSession?.scopeId ?? conversation.threadRef,
+          status: "refused",
+          detail: JSON.stringify({ approvalOutcome: "sealed_thread", cause }),
+        });
+        return blocked;
       };
       let request = input;
 
@@ -466,6 +468,7 @@ export function createTurnMethods(
         routed: Boolean(req.approval || req.spawned || replay),
         ...(req.botActor ? { bot: true } : {}),
       };
+      let botTurn: Run | undefined;
       if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming)) {
         const ambientRef =
           spineRouted && origin.kind === "human" && origin.messageTs
@@ -498,9 +501,8 @@ export function createTurnMethods(
           return { status: "silent", steered: true, stopped };
         }
         if (route.kind === "drop") return { status: "refused", reason: "empty message" };
+        if (route.kind === "turn" && route.reason === "bot-turn" && prefs.midTurn === "steer") botTurn = live?.run;
         if (live?.run && route.kind !== "turn") {
-          const sealed = await sealedByApproval();
-          if (sealed) return sealed;
           const target = live.run;
           const steerTs =
             (origin.kind === "human" ? (origin.messageTs ?? origin.entryTs) : undefined) ??
@@ -546,14 +548,19 @@ export function createTurnMethods(
           };
       }
 
-      const enqueue = () =>
-        deps.runs.enqueue({
+      const enqueued = await withCurrentProjectRoster(async () => {
+        const queued = await deps.runs.enqueue({
           sessionId: conversation.threadRef,
           request,
           maxAttempts: deps.maxAttempts,
           ...(dedupKey ? { dedupKey } : {}),
         });
-      const enqueued = await withCurrentProjectRoster(enqueue);
+        if (botTurn)
+          await stopRun(botTurn, false, true).catch(
+            reportFailureAs("turn: stop the bot's turn behind a queued Steer", false, `run=${botTurn.id}`),
+          );
+        return queued;
+      });
       if (!enqueued) return { status: "refused", reason: "project membership changed; retry from the current project" };
       const { run, deduped } = enqueued;
       if (deduped && redeliveryKey && run.dedupKey === redeliveryKey) return { status: "silent" };
@@ -561,10 +568,7 @@ export function createTurnMethods(
       if (spineRouted) deps.engaged?.engage({ tenantId: run.tenantId, threadRef: conversation.threadRef });
       const terminalResult = deduped && isTerminal(run.status) ? run.result : null;
       if (req.async && !terminalResult) return { status: "queued", runId: run.id };
-      const result = terminalResult ? await withAdminLink(terminalResult) : await awaitRun(run.id);
-      return req.origin?.kind === "automation" && req.origin.destination?.type === "webhook"
-        ? { ...result, runId: run.id }
-        : result;
+      return terminalResult ? withAdminLink(terminalResult) : awaitRun(run.id);
     },
 
     subscribeSessionStates(cb, opts) {
@@ -643,8 +647,11 @@ export function createTurnMethods(
       const replyComplete = deps.turnStream?.isReplyDone(runId) ?? false;
       const activity = await deps.runActivity?.list(runId);
       const reasoning = deps.turnStream?.reasoning(runId) ?? [];
+      const plannedRequeue = run.lastStop?.kind === "parked" || run.lastStop?.kind === "shutdown";
       const stale =
-        run.status === "pending" ? run.attempts > 0 : !alive && leaseLapsed(run, Date.now() - STALE_LEASE_GRACE_MS);
+        run.status === "pending"
+          ? run.attempts > 0 && !plannedRequeue
+          : !alive && leaseLapsed(run, Date.now() - STALE_LEASE_GRACE_MS);
       return {
         desktopClientId: desktopClientForTurn({ ...run.request, attempt: run.attempts }),
         status: run.status,
@@ -742,7 +749,7 @@ export function createTurnMethods(
       return (await deps.runs.withdraw(runId)) ? { withdrawn: true } : { withdrawn: false, reason: "started" };
     },
 
-    async signalRun(runId, signal, viewer) {
+    async signalRun(runId, { remark, ...signal }, viewer) {
       if (!deps.signals) return { accepted: false, reason: "signals_unavailable" };
       const run = await deps.runs.get(runId);
       if (!run) return { accepted: false, reason: "not_found" };
@@ -820,17 +827,20 @@ export function createTurnMethods(
       if (route.kind === "turn") {
         const request =
           signal.request ?? (viewer ? await viewerSteerRequest(run, viewer, signal.text ?? "") : undefined);
+        if (route.reason === "bot-turn" && signal.queuedRunId) {
+          await stopRun(run, false, true);
+          return { accepted: false, reason: "queued_started" };
+        }
         if (signal.queuedRunId || !request) return { accepted: false, reason: "not_steerable", why: route.reason };
         const own = await methods.turn({
           ...request,
           text: signal.text ?? "",
           ...(signal.ts ? { idempotencyKey: `signal-turn:${runId}:${signal.ts}` } : {}),
-          midTurn: "queue",
+          midTurn: route.reason === "bot-turn" && !remark ? "steer" : "queue",
           async: true,
         });
-        return own.runId
-          ? { accepted: true, queuedRunId: own.runId }
-          : { accepted: false, reason: own.reason ?? own.status };
+        if (!own.runId) return { accepted: false, reason: own.reason ?? own.status };
+        return own.steered ? { accepted: true } : { accepted: true, queuedRunId: own.runId };
       }
       const outbound = {
         ...signal,

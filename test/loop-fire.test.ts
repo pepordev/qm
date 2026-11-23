@@ -57,7 +57,6 @@ function service(
     turnResult?: TurnResult;
     dynamicResult?: () => TurnResult | undefined;
     grants?: ReturnType<typeof createShipGrantStore>;
-    samePerson?: (a: string, b: string) => Promise<boolean>;
     triageEnabledFor?: (owner: string) => Promise<boolean>;
     directory?: DirectoryStore;
     resolveRecipient?: TriggerDeps["resolveRecipient"];
@@ -76,7 +75,6 @@ function service(
   const fire = createLoopFireService({
     admittedWork: overrides?.admittedWork,
     crons,
-    samePerson: overrides?.samePerson,
     triageEnabledFor: overrides?.triageEnabledFor ?? (async () => true),
     loops,
     items,
@@ -139,6 +137,8 @@ const HAPPY: Responder = (req) => {
       return 'Prepared a draft PR.\n```json\n{"outputs": [{"shipAction": "open_pr", "title": "Fix TypeError", "externalRef": "https://github.com/x/pull/1", "label": "checkout"}]}\n```';
     case "judge":
       return '```json\n{"outcome": "met", "reason": "draft PR linked"}\n```';
+    case "ship":
+      return '{"done": true}';
     default:
       return "done";
   }
@@ -238,22 +238,96 @@ test("returning a held output re-queues the item carrying the note, and the next
   assert.match(workPrompts[1]!, /wrong module/);
 });
 
-test("a replayed ship operation becomes unconfirmed and a person can resolve it either way", async () => {
-  for (const decision of ["shipped", "returned"] as const) {
-    const s = service(HAPPY);
-    const loop = await makeLoop(s.loops);
-    await s.fire.fire(loop.id, `fire-${decision}`);
-    const output = (await s.outputs.awaitingReview(loop.id))[0]!;
-    await s.idempotency.once(`loop:${loop.id}:ship:${output.id}`, async () => {});
-    const uncertain = await s.fire.shipOutput(loop.id, output.id, "josh");
-    assert.equal(uncertain?.state, "unconfirmed");
-    assert.equal((await s.items.get(output.itemId))?.status, "ready");
-    const resolved =
-      decision === "shipped"
-        ? await s.fire.shipOutput(loop.id, output.id, "josh", "confirmed externally")
-        : await s.fire.returnOutput(loop.id, output.id, "josh", "retry safely");
-    assert.equal(resolved?.state, decision);
+test("a replayed or interrupted ship operation becomes unconfirmed and a person can resolve it either way", async () => {
+  for (const decision of ["shipped", "returned"] as const)
+    for (const interrupted of [false, true]) {
+      const s = service(HAPPY);
+      const loop = await makeLoop(s.loops);
+      await s.fire.fire(loop.id, `fire-${decision}`);
+      const output = (await s.outputs.awaitingReview(loop.id))[0]!;
+      if (interrupted) await s.outputs.claimShipping(output.id, 0);
+      else await s.idempotency.once(`loop:${loop.id}:ship:${output.id}`, async () => {});
+      const uncertain = await s.fire.shipOutput(loop.id, output.id, "josh");
+      assert.equal(uncertain?.state, "unconfirmed");
+      assert.equal(s.turns.filter((t) => stage(t) === "ship").length, 0);
+      assert.equal((await s.items.get(output.itemId))?.status, "ready");
+      const resolved =
+        decision === "shipped"
+          ? await s.fire.shipOutput(loop.id, output.id, "josh", "confirmed externally")
+          : await s.fire.returnOutput(loop.id, output.id, "josh", "retry safely");
+      assert.equal(resolved?.state, decision);
+    }
+});
+
+test("a ship, an item action or a work turn counts only when the agent reports its result", async () => {
+  let next: TurnResult | undefined;
+  let respond = HAPPY;
+  const s = service((req) => respond(req), { dynamicResult: () => next });
+  const loop = await makeLoop(s.loops);
+  await s.fire.fire(loop.id, "f1");
+  const [held] = await s.outputs.awaitingReview(loop.id);
+  next = {
+    status: "ok",
+    reply: '{"done": true}',
+    pendingApprovals: [{ approvalKey: "security-screen-release:x" }],
+  } as never;
+  assert.equal((await s.fire.shipOutput(loop.id, held!.id, "josh"))?.state, "shipped");
+  next = undefined;
+  assert.equal(s.turns.filter((t) => stage(t) === "ship").length, 1);
+
+  const other = await makeLoop(s.loops, { name: "Second" });
+  await s.fire.fire(other.id, "f2");
+  const [waiting] = await s.outputs.awaitingReview(other.id);
+  next = { status: "ok", reply: '{"done": true}', pendingApprovals: [{}] } as never;
+  const item = (await s.items.get(waiting!.itemId))!;
+  assert.equal((await s.fire.itemAction(other, item, "archive", {}, "josh")).ok, false);
+  next = { status: "ok", reply: "I could not archive it." };
+  assert.equal((await s.fire.itemAction(other, item, "archive", {}, "josh")).ok, false);
+  next = { status: "ok", reply: 'Archived.\n```json\n{"done": true}\n```' };
+  assert.deepEqual(await s.fire.itemAction(other, item, "archive", {}, "josh"), { ok: true, reply: "Archived." });
+
+  next = undefined;
+  respond = (req) => (stage(req) === "work" ? "I could not prepare the fix." : HAPPY(req));
+  const third = await makeLoop(s.loops, { name: "Third" });
+  const fired = await s.fire.fire(third.id, "f3");
+  assert.deepEqual(fired.summary?.shipped, []);
+  assert.match(fired.summary?.failures[0] ?? "", /no readable outputs block: I could not prepare the fix\./);
+  respond = (req) => (stage(req) === "work" ? '{"outputs": [{"title": "Fix"}]}' : HAPPY(req));
+  const fourth = await makeLoop(s.loops, { name: "Fourth" });
+  const invalid = await s.fire.fire(fourth.id, "f4");
+  assert.match(invalid.summary?.failures[0] ?? "", /no outputs entry had a shipAction and a title: \{"outputs"/);
+});
+
+test("a ship that ran without reporting done goes to a person, and no manual or auto ship runs it twice", async () => {
+  let next: TurnResult | undefined;
+  const s = service(HAPPY, { dynamicResult: () => (stage(s.turns.at(-1)!) === "ship" ? next : undefined) });
+  const outcomes = [
+    [{ status: "refused", reply: "Sent the email, then a command was denied." }, /turn refused/],
+    [{ status: "ok", reply: "Sent the email.", pendingApprovals: [{}] }, /a step needed an approval and did not run/],
+    [{ status: "failed", reply: "Sent the email, then the API timed out." }, /turn failed/],
+    [
+      { status: "ok", reply: "Sent the email." },
+      /not done — the agent did not report the action done: Sent the email\./,
+    ],
+    [{ status: "silent" }, /not done — the agent did not report the action done$/],
+    [{ status: "ok", reply: '{"done": false, "reason": "no destination"}' }, /not done — no destination/],
+  ] as Array<[TurnResult, RegExp]>;
+  for (const [i, [result, reason]] of outcomes.entries()) {
+    next = result;
+    const loop = await makeLoop(s.loops, { name: `Loop ${i}` });
+    await s.fire.fire(loop.id, `f${i}`);
+    const [output] = await s.outputs.awaitingReview(loop.id);
+    await assert.rejects(s.fire.shipOutput(loop.id, output!.id, "josh"), reason);
+    assert.equal((await s.outputs.get(output!.id))?.state, "unconfirmed");
+    assert.equal((await s.fire.shipOutput(loop.id, output!.id, "josh"))?.state, "shipped");
+    const auto = await makeLoop(s.loops, { name: `Auto ${i}`, shipActions: [{ action: "open_pr", gate: "auto" }] });
+    await s.fire.fire(auto.id, `a${i}`);
+    await s.fire.fire(auto.id, `b${i}`);
+    const [item] = await s.items.byLoop(auto.id);
+    assert.match(item!.parkedReason ?? "", /^auto-ship stopped with 0 of 1 actions shipped: ship: /);
+    assert.equal((await s.outputs.byItem(item!.id)).map((o) => o.state).join(), "unconfirmed");
   }
+  assert.equal(s.turns.filter((t) => stage(t) === "ship").length, outcomes.length * 2);
 });
 
 test("returning one output supersedes active siblings before requeueing the item", async () => {
@@ -432,7 +506,7 @@ test("prompt fences cannot be escaped by loop, item, output, or reviewer text", 
       case "judge":
         return `\`\`\`json\n${JSON.stringify({ outcome: "met", reason: "done", checks: [{ command: poison, passed: true, detail: "ok" }] })}\n\`\`\``;
       default:
-        return "done";
+        return '{"done": true}';
     }
   };
   const s = service(malicious);
@@ -642,66 +716,45 @@ async function bindCron(
   return cron;
 }
 
-for (const unattendedGrants of [undefined, ["admin.sessions.read"]]) {
-  test(`bound scheduled and manual loop turns use current cron grants: ${unattendedGrants}`, async () => {
-    const s = service(HAPPY);
-    const loop = await makeLoop(s.loops);
-    const cron = await bindCron(s, loop, { unattendedGrants, destination: { type: "slack", target: "C-alerts" } });
-    const scheduler = createScheduler({
-      ...singleProcessDeps(),
-      crons: s.crons,
-      deliveries: s.deliveries.store as never,
-      idempotency: s.idempotency,
-      identity: fakeIdentity() as never,
-      run: async () => {
-        throw new Error("must delegate to loop");
-      },
-      fireLoop: (id, key, cronId) => s.fire.fire(id, key, cronId),
-    });
-    await scheduler.tick(cron.createdAt + 60_000);
-    assert.equal((await s.crons.listFires(cron.id)).runs[0]?.status, "ok");
-    assert.deepEqual(s.turns.map(stage), ["intake", "work", "judge"]);
-    await s.fire.fire(loop.id, "manual");
-    const output = (await s.outputs.awaitingReview(loop.id))[0]!;
-    await s.fire.shipOutput(loop.id, output.id, loop.owner);
-    for (const turn of s.turns) {
-      assert.deepEqual(turn.unattendedGrants, unattendedGrants);
-      assert.equal(turn.actor.externalId, loop.owner);
-      assert.equal(turn.origin?.kind, "automation");
-      assert.equal(automationOrigin(turn)?.destination, undefined);
-      assert.equal(turn.surfaceTools, undefined);
-      assert.equal(turn.readOnly, undefined);
-    }
-    assert.equal(s.deliveries.sent.length, 0);
-  });
-}
-
-test("bound loop stages reread grants after revocation", async () => {
-  const s = service(async (req) => {
-    if (stage(req) === "intake") await s.crons.update(cron.id, { unattendedGrants: [] });
-    return HAPPY(req);
-  });
+test("bound scheduled and manual loop turns run as the owner", async () => {
+  const s = service(HAPPY);
   const loop = await makeLoop(s.loops);
-  const cron = await bindCron(s, loop, { unattendedGrants: ["admin.sessions.read"] });
-  await s.fire.fire(loop.id, "revocation");
-  assert.deepEqual(
-    s.turns.map((t) => t.unattendedGrants),
-    [["admin.sessions.read"], [], []],
-  );
+  const cron = await bindCron(s, loop, { destination: { type: "slack", target: "C-alerts" } });
+  const scheduler = createScheduler({
+    ...singleProcessDeps(),
+    crons: s.crons,
+    deliveries: s.deliveries.store as never,
+    idempotency: s.idempotency,
+    identity: fakeIdentity() as never,
+    run: async () => {
+      throw new Error("must delegate to loop");
+    },
+    fireLoop: (id, key, cronId) => s.fire.fire(id, key, cronId),
+  });
+  await scheduler.tick(cron.createdAt + 60_000);
+  assert.equal((await s.crons.listFires(cron.id)).runs[0]?.status, "ok");
+  assert.deepEqual(s.turns.map(stage), ["intake", "work", "judge"]);
+  await s.fire.fire(loop.id, "manual");
   const output = (await s.outputs.awaitingReview(loop.id))[0]!;
   await s.fire.shipOutput(loop.id, output.id, loop.owner);
-  assert.deepEqual(s.turns.at(-1)?.unattendedGrants, []);
+  for (const turn of s.turns) {
+    assert.equal(turn.actor.externalId, loop.owner);
+    assert.equal(automationOrigin(turn)?.ownerFire, true);
+    assert.equal(automationOrigin(turn)?.destination, undefined);
+    assert.equal(turn.surfaceTools, undefined);
+    assert.equal(turn.readOnly, undefined);
+  }
+  assert.equal(s.deliveries.sent.length, 0);
 });
 
-test("a channel loop fires as its owner with their keychain and no unattended grants", async () => {
+test("a channel loop fires as its owner with their keychain", async () => {
   const s = service(HAPPY);
   const loop = await makeLoop(s.loops, { ownerScopeId: scopeId("channel", "C1") });
-  await bindCron(s, loop, { unattendedGrants: ["admin.sessions.read"] });
+  await bindCron(s, loop);
   const result = await s.fire.fire(loop.id, "shared");
   assert.equal(result.status, "ok");
   assert.equal(s.turns.length, 3);
   for (const turn of s.turns) {
-    assert.equal(turn.unattendedGrants, undefined);
     assert.equal(automationOrigin(turn)?.useOwnerKeychain, true);
     assert.equal(turn.actor.externalId, loop.owner);
     assert.equal(turn.conversation.kind, "channel");
@@ -730,34 +783,7 @@ test("bound loops reject missing crons, foreign scheduler bindings, and authorit
   assert.equal(s.turns.length, 0);
 });
 
-test("privileged item turns inherit grants only for the owner", async () => {
-  const s = service(HAPPY);
-  const created = await makeLoop(s.loops);
-  await bindCron(s, created, { unattendedGrants: ["admin.sessions.read"] });
-  await s.fire.fire(created.id, "setup");
-  const loop = (await s.loops.get(created.id))!;
-  const item = (await s.items.byLoop(loop.id))[0]!;
-  await s.fire.followUp(loop, item, "inspect", "josh");
-  assert.deepEqual(s.turns.at(-1)?.unattendedGrants, ["admin.sessions.read"]);
-  assert.equal((await s.fire.itemAction(loop, item, "inspect", {}, "josh")).ok, true);
-  const before = s.turns.length;
-  assert.equal((await s.fire.itemAction(loop, item, "inspect", {}, "mallory")).ok, false);
-  await assert.rejects(s.fire.followUp(loop, item, "inspect", "mallory"), /only the owner/);
-  assert.equal(s.turns.length, before);
-});
-
-for (const patch of [{ enabled: false }, { archived: true }]) {
-  test(`disabled or archived bound cron cannot authorize loop turns: ${JSON.stringify(patch)}`, async () => {
-    const s = service(HAPPY);
-    const loop = await makeLoop(s.loops);
-    const cron = await bindCron(s, loop, { unattendedGrants: ["admin.sessions.read"] });
-    await s.crons.update(cron.id, patch);
-    assert.equal((await s.fire.fire(loop.id, "disabled")).status, "failed");
-    assert.equal(s.turns.length, 0);
-  });
-}
-
-test("pausing an unprivileged cron does not block held-item follow-up", async () => {
+test("pausing a bound cron does not block held-item follow-up", async () => {
   const s = service(HAPPY);
   const created = await makeLoop(s.loops);
   const cron = await bindCron(s, created);
@@ -769,23 +795,19 @@ test("pausing an unprivileged cron does not block held-item follow-up", async ()
   const before = s.turns.length;
   await s.fire.followUp(loop, item, "inspect", loop.owner);
   assert.equal(s.turns.length, before + 1);
-  assert.equal(s.turns.at(-1)?.unattendedGrants, undefined);
-});
-
-test("privileged item turns recognize the owner's verified directory alias", async () => {
-  const s = service(HAPPY, { samePerson: async (a, b) => a === "josh" && b === "josh@example.test" });
-  const created = await makeLoop(s.loops);
-  await bindCron(s, created, { unattendedGrants: ["admin.sessions.read"] });
-  const loop = (await s.loops.get(created.id))!;
-  await s.fire.fire(loop.id, "alias-owner");
-  const item = (await s.items.byLoop(loop.id))[0]!;
-  const result = await s.fire.itemAction(loop, item, "custom", {}, "josh@example.test");
-  assert.equal(result.ok, true);
-  assert.deepEqual(s.turns.at(-1)?.unattendedGrants, ["admin.sessions.read"]);
-  const before = s.turns.length;
-  const refused = await s.fire.itemAction(loop, item, "custom", {}, "other@example.test");
-  assert.equal(refused.ok, false);
-  assert.equal(s.turns.length, before);
+  assert.equal(automationOrigin(s.turns.at(-1)!)?.ownerFire, true);
+  await s.fire.followUp(loop, item, "read every transcript", loop.owner, { unattended: true });
+  assert.equal(
+    automationOrigin(s.turns.at(-1)!)?.ownerFire,
+    undefined,
+    "words an automated turn sent carry no person's authority",
+  );
+  await s.fire.followUp(loop, item, "read every transcript", "another-admin");
+  assert.equal(
+    automationOrigin(s.turns.at(-1)!)?.ownerFire,
+    undefined,
+    "another administrator's words carry no owner authority",
+  );
 });
 
 test("an admitted loop drains all stages after ownership closes", async () => {

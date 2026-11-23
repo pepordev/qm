@@ -22,6 +22,10 @@ const UNTENANTED: Record<string, string> = {
   superserve_config_epochs: "numbers the installation's sandbox configuration generations, shared by every tenant",
   fly_peer_claims: "assigns the installation's WireGuard peers to core processes",
   fly_deploy_ports: "allocates ports inside the installation's shared Fly app across every tenant's deployments",
+  app_hosts:
+    "maps every company's published app hostnames to their tenant so two companies cannot claim one address, read only through definer functions",
+  tenant_external_orgs:
+    "maps a trusted provider's organization to the tenant it self-served, read before any tenant binds and only through a definer function",
 };
 
 describe("tenant tables", () => {
@@ -147,16 +151,16 @@ describe("tenant tables", () => {
   it("upserts on tenant-first keys, so the same natural key lives once per tenant", async () => {
     const grants = createPostgresAdminGrantStore(appDatabaseUrl);
     const grant = { principalId: "p", scopeId: scopeId("org", "o"), role: "org_admin" as const, grantedBy: "x" };
-    for (const tenant of [tenantA, tenantB]) {
-      await withTenant(tenant, () => grants.put(grant));
-      await withTenant(tenant, () => grants.put({ ...grant, grantedBy: tenant }));
+    for (const id of [tenantA, tenantB]) {
+      await withTenant(id, (tenant) => grants.put(tenant, grant));
+      await withTenant(id, (tenant) => grants.put(tenant, { ...grant, grantedBy: id }));
     }
     assert.deepEqual(
-      (await withTenant(tenantA, () => grants.all())).map((g) => g.grantedBy),
+      (await withTenant(tenantA, (tenant) => grants.all(tenant))).map((g) => g.grantedBy),
       [tenantA],
     );
     assert.deepEqual(
-      (await withTenant(tenantB, () => grants.all())).map((g) => g.grantedBy),
+      (await withTenant(tenantB, (tenant) => grants.all(tenant))).map((g) => g.grantedBy),
       [tenantB],
     );
   });

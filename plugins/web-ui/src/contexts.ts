@@ -19,6 +19,7 @@ import {
 } from "lucide";
 import {
   api,
+  isSharedScopeId,
   sharedContextLabel,
   type CoreContext,
   type CoreProject,
@@ -29,7 +30,7 @@ import {
 import { UI_BASE } from "./deep-link";
 import { errMessage, swallowAs } from "../../chassis/src/errors";
 import { actionSnippet, avatarTpl, fieldSelect, formatBytes, menuSelect, relTime } from "./ui";
-import { slackMark } from "./slack-mark";
+import { chatSurfaceMark } from "./surface-mark";
 import { icon } from "./icons";
 import { appState, replacePanePreservingFocus, switchView, syncUrlFromState } from "./shell";
 import { startNewChat } from "./sessions";
@@ -54,7 +55,7 @@ interface ScopeFile {
   createdAt: number;
   openable: boolean;
 }
-interface ScopeDeployment {
+interface ScopeApp {
   id: string;
   name: string;
   status: string;
@@ -71,7 +72,7 @@ interface ScopeResourcesView {
   files: ScopeFile[];
   webhooks: WebhookView[];
   crons: CronView[];
-  deployments: ScopeDeployment[];
+  apps: ScopeApp[];
   skills: ScopeSkill[];
   manageable: boolean;
 }
@@ -187,15 +188,13 @@ export async function renderContexts(): Promise<void> {
     contextsNotice = errMessage(e, "Failed to load contexts.");
   }
   contextsLoading = false;
-  if (
-    contextsState.selected &&
-    contextsState.list.some((c) => c.scopeId === contextsState.selected) &&
-    contextsState.resourcesScope !== contextsState.selected
-  ) {
-    void loadScopeResources(contextsState.selected);
-    void loadAmbientPolicy(contextsState.selected, drawContexts);
+  if (contextsState.selected && contextsState.list.some((c) => c.scopeId === contextsState.selected)) {
+    if (contextsState.resourcesScope !== contextsState.selected) {
+      void loadScopeResources(contextsState.selected);
+      void loadAmbientPolicy(contextsState.selected, drawContexts);
+      void loadChannelHeader(contextsState.selected, drawContexts);
+    }
     void loadContextModel(contextsState.selected, drawContexts);
-    void loadChannelHeader(contextsState.selected, drawContexts);
   }
   drawContexts();
 }
@@ -241,7 +240,7 @@ export function personalScopeId(): string | null {
 }
 
 export function resolveProjectScope(contexts: readonly CoreContext[], slug: string): string | null {
-  if (slug.startsWith("channel:") || slug.startsWith("group:")) {
+  if (isSharedScopeId(slug)) {
     return contexts.some((context) => context.scopeId === slug) ? slug : null;
   }
   const normalized = slug.toLowerCase();
@@ -267,6 +266,10 @@ function metaForScope(scopeId: string | null, fallbackName?: string | null): { t
 
 export function scopeTitle(scopeId: string | null, fallbackName?: string | null): string {
   return metaForScope(scopeId, fallbackName).title;
+}
+
+export function scopeGlyph(scopeId: string | null, fallbackName?: string | null): IconNode {
+  return metaForScope(scopeId, fallbackName).glyph;
 }
 
 export function scopeChip(scopeId: string | null, fallbackName?: string | null): TemplateResult {
@@ -529,7 +532,7 @@ function scopeResourcesEmpty(scopeId: string): boolean {
     r.files.length === 0 &&
     r.webhooks.length === 0 &&
     r.crons.length === 0 &&
-    r.deployments.length === 0 &&
+    r.apps.length === 0 &&
     r.skills.length === 0,
   );
 }
@@ -853,7 +856,7 @@ function resourceSections(scopeId: string): TemplateResult | typeof nothing {
     r.files.length === 0 &&
     r.webhooks.length === 0 &&
     r.crons.length === 0 &&
-    r.deployments.length === 0 &&
+    r.apps.length === 0 &&
     r.skills.length === 0
   ) {
     return nothing;
@@ -878,7 +881,7 @@ function resourceSections(scopeId: string): TemplateResult | typeof nothing {
         : nothing
     }
     ${r.webhooks.length ? resourceGroup("Webhooks", r.webhooks.map(webhookRow)) : nothing}
-    ${r.deployments.length ? resourceGroup("Apps", r.deployments.map(deploymentRow)) : nothing}
+    ${r.apps.length ? resourceGroup("Apps", r.apps.map(appRow)) : nothing}
   `;
 }
 
@@ -922,9 +925,9 @@ async function deleteScopeSkill(id: string): Promise<void> {
 }
 
 function resourceGroup(label: string, rows: TemplateResult[]): TemplateResult {
-  const view = label === "Apps" ? "deploys" : label.toLowerCase();
+  const view = label.toLowerCase();
   const scope = contextsState.resourcesScope;
-  const supportsScopeLink = view === "files" || view === "deploys";
+  const supportsScopeLink = view === "files" || view === "apps";
   const href = `${UI_BASE}/${encodeURIComponent(view)}${scope && supportsScopeLink ? `?scope=${encodeURIComponent(scope)}` : ""}`;
   return html`
     <section class="context-panel context-resource-group">
@@ -1041,7 +1044,7 @@ function skillRow(s: ScopeSkill, manage = false): TemplateResult {
   `;
 }
 
-function deploymentRow(d: ScopeDeployment): TemplateResult {
+function appRow(d: ScopeApp): TemplateResult {
   return html`
     <div class="context-session-row context-resource-row">
       <span class="context-session-title" dir="auto">${d.name}</span>
@@ -1167,7 +1170,6 @@ async function deleteProject(context: CoreContext): Promise<void> {
     await api(`/api/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
     contextsFetchSeq++;
     contextsState.list = contextsState.list.filter((c) => c.scopeId !== context.scopeId);
-    // Its chats go too; left in the list they would regroup as an unnamed group conversation.
     sessionsState.list = sessionsState.list.filter((s) => s.scopeId !== context.scopeId);
     renderList();
   } catch (error) {
@@ -1198,7 +1200,6 @@ onCustomEmojiLoaded(() => {
   if (appState.currentView === "contexts") drawContexts();
 });
 
-/** Saves a project's icon; resolves to an error message, or null on success. */
 export async function setProjectIcon(project: CoreProject, value: ProjectIcon | null): Promise<string | null> {
   try {
     const updated = projectFromResponse(
@@ -1477,7 +1478,7 @@ async function loadScopeResources(scopeId: string): Promise<void> {
       files: r.files ?? [],
       webhooks: r.webhooks ?? [],
       crons: r.crons ?? [],
-      deployments: r.deployments ?? [],
+      apps: r.apps ?? [],
       skills: r.skills ?? [],
       manageable: r.manageable === true,
     };
@@ -1493,13 +1494,12 @@ async function loadScopeResources(scopeId: string): Promise<void> {
 }
 
 function contextSessionRow(s: CoreSession): TemplateResult {
-  const surface = surfaceOf(s);
   const readOnly = !s.canContinue;
   return html`
     <button class="context-session-row" type="button" @click=${() => void openFromContext(s)}>
       <span class="context-session-title" dir="auto">${groupDmTitle(s)}</span>
       <span class="context-session-meta">
-        ${surface === "slack" ? html`<span class="surface surface-slack">${slackMark(13, true)}</span>` : html`<span class="badge">${surface}</span>`}
+        ${surfaceOf(s) === "chat" ? chatSurfaceMark(s, 13, "surface surface-mark") : html`<span class="badge">${surfaceOf(s)}</span>`}
         ${readOnly ? html`<span class="ro-lock" ${tip("Read-only. Replies happen on the original surface")}>${icon(Lock, 12)}</span>` : nothing}
         <span>${relTime(activityOf(s))}</span>
       </span>

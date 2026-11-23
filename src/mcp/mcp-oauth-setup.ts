@@ -122,7 +122,6 @@ export async function setupOAuthUserServer(
   input: OAuthUserSetupInput,
   opts: { redirectUri?: string; clientName: string; fetchImpl?: Fetch },
 ): Promise<OAuthUserSetup> {
-  // Admin-supplied URLs: refuse private and loopback addresses, as core does for every MCP/OAuth endpoint.
   const fetchImpl = opts.fetchImpl ?? publicFetch;
   const resource = new URL(input.url);
   let authorize = httpsUrl(input.oauthAuthorizeUrl);

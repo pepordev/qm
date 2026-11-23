@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ScopeId } from "../types.ts";
+import { parseScopeId, type ScopeId } from "../types.ts";
 import { dateStr } from "./notebook.ts";
 
 export type MemorySensitivity = "ordinary" | "unknown" | "sensitive" | "restricted";
@@ -14,6 +14,7 @@ export interface MemoryFact extends MemoryProvenance {
   id: string;
   text: string;
   author?: string;
+  sessionId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -37,6 +38,8 @@ export class MemoryFactsMissing extends Error {
   }
 }
 
+export class MemoryForgetRefused extends Error {}
+
 const sensitivityOrder: MemorySensitivity[] = ["ordinary", "unknown", "sensitive", "restricted"];
 
 export function isMemorySensitivity(value: unknown): value is MemorySensitivity {
@@ -58,7 +61,7 @@ export function mergeProvenance(
 
 export function captureProvenance(scope: ScopeId, context: MemoryCaptureMetadata | undefined): MemoryProvenance {
   const merged = mergeProvenance(context?.inheritedFacts ?? [], context?.sensitivity ?? "unknown");
-  const source = context?.conversationScopeId ?? scope;
+  const source = parseScopeId(scope).kind === "persona" ? scope : (context?.conversationScopeId ?? scope);
   return {
     sensitivity: merged.sensitivity,
     sources: merged.sources.includes(source) ? merged.sources : [...merged.sources, source],
@@ -87,16 +90,25 @@ export interface MemoryCandidate {
   claim?: string;
   text: string;
   source?: MemorySource;
+  sessionId?: string;
 }
 
 export const normalizeClaim = (text: string) => text.trim().toLowerCase();
+
+export const fromOtherSession = (fact: { sessionId?: string }, sessionId: string | undefined): boolean =>
+  !sessionId || fact.sessionId !== sessionId;
 
 export function recentCandidates(facts: readonly MemoryFact[]): MemoryCandidate[] {
   return facts.map(factCandidate).reverse();
 }
 
 export function factCandidate(fact: MemoryFact): MemoryCandidate {
-  return { id: fact.id, claim: fact.text, text: renderFacts([fact]) };
+  return {
+    id: fact.id,
+    claim: fact.text,
+    text: renderFacts([fact]),
+    ...(fact.sessionId ? { sessionId: fact.sessionId } : {}),
+  };
 }
 
 export function factLine(fact: Shown & Pick<MemoryFact, "id">): string {

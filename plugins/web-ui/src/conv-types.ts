@@ -76,7 +76,7 @@ export interface ChatSurface {
   isStopping(): boolean;
   currentTurnOptions(): TurnOptions;
   turnRuntime(): TurnRuntime | null;
-  newChat(context?: { scopeId: string; name: string | null }): string;
+  newChat(context?: { scopeId: string; name: string | null }, threadRef?: string): string;
   teardown(): void;
   resetChatState(): void;
   mountContinuable(
@@ -107,7 +107,6 @@ export interface ChatSurface {
   setTurnRuntime(runtime: TurnRuntime | null): void;
   requestBackgroundPanel(sessionId: string | null, threadRef: string | null): void;
   activePendingApprovals(): PendingApproval[];
-  hasUnresolvedApproval(): boolean;
   resolveCommandApproval(decision: ApprovalDecision): void;
   approvalSummaryView(a: PendingApproval, expanded?: boolean): TemplateResult;
   notePendingSessionOnSend(): void;
@@ -122,6 +121,7 @@ export interface ChatSurface {
   mountReadOnlyPage(s: CoreSession, page: import("./core-bridge").TranscriptPage): void;
   transcriptAnchor(): number | null;
   resumeIfIdle(): void;
+  catchUp(): void;
   redraw(): void;
   dispose(): void;
 }
@@ -156,6 +156,8 @@ export interface ComposerSurface {
   fillSuggestedPrompt(prompt: string, agent: Agent): void;
   addAnnotations(text: string, files: File[], annotationId?: string, remove?: boolean): Promise<boolean>;
   sendSuggestedPrompt(prompt: string, agent: Agent): Promise<void>;
+  readyToSend(): boolean;
+  sendText(text: string, agent: Agent): Promise<void>;
   resizeComposer(): void;
   currentModelOption(): ModelOption | undefined;
   followsDefault(): boolean;

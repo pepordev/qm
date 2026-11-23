@@ -28,6 +28,7 @@ export const tenantSettingsSchema = z
     orgSlug: z.string().refine(isDnsLabel, "expected a lowercase org slug"),
     handle: appHandleSchema,
     slackBridgeToken: z.string().regex(/^[\x21-\x7e]{16,}$/, "expected a Slack service bridge token"),
+    partnerChatAccount: text,
     spritesToken: text,
     spritesNamePrefix: namePrefix,
     modalAppName: text,
@@ -39,6 +40,7 @@ export const tenantSettingsSchema = z
     sandboxBackend,
     sandboxScopeBackends: z.partialRecord(z.enum(SCOPE_KINDS), sandboxBackend),
     serving: z.boolean(),
+    deploymentModelKey: z.boolean(),
   })
   .partial()
   .strict();

@@ -7,12 +7,12 @@ import { orgId } from "../config.ts";
 import { canonicalPerson, samePerson } from "../directory/person.ts";
 import { reportFailure } from "../util/errors.ts";
 import { bootTenant } from "../tenants/boot.ts";
-import { boundTenant } from "../tenants/context.ts";
 import { labelOfAppHost } from "../tenants/app-handle.ts";
 import type { ServerDeps } from "./deps.ts";
 import { apiRoutes } from "./routes/index.ts";
 import { compilePath, findRoute, type Route } from "./routes/route.ts";
 import { activePrincipal } from "./routes/shared.ts";
+import type { Tenant } from "../tenants/context.ts";
 
 export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["GET /api/sessions", "/v1/sessions"],
@@ -75,8 +75,10 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["PUT /api/sessions/:id/persona", "/v1/sessions/:id/persona"],
   ["POST /api/sessions/:id/share", "/v1/sessions/:id/share"],
   ["POST /api/sessions/:id/title", "/v1/sessions/:id/title"],
+  ["POST /api/sessions/:id/next-prompt", "/v1/sessions/:id/next-prompt"],
   ["POST /api/sessions/:id/detach", "/v1/sessions/:id/detach"],
   ["POST /api/sessions/:id/goal/cancel", "/v1/sessions/:id/goal/cancel"],
+  ["POST /api/sessions/:id/goal/resume", "/v1/sessions/:id/goal/resume"],
   ["POST /api/sessions/:id/expand", "/v1/sessions/:id/expand"],
   ["POST /api/sessions/:id/fork", "/v1/sessions/:id/fork"],
   ["PUT /api/ui-state", "/v1/ui-state"],
@@ -134,20 +136,22 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["POST /api/suggested-activities", "/v1/suggested-activities"],
   ["POST /api/suggested-activities/dismiss", "/v1/suggested-activities/dismiss"],
   ["POST /api/connectors/:provider/start", "/v1/connectors/oauth/:provider/start"],
+  ["GET /api/app-return", "/v1/app-return"],
   ["GET /api/keychain/overview", "/v1/keychain/overview"],
   ["POST /api/keychain/grants/:id/revoke", "/v1/keychain/grants/:id/revoke"],
   ["POST /api/keychain/drops", "/v1/keychain/drops"],
   ["DELETE /api/keychain/credentials/:id", "/v1/keychain/credentials/:id"],
-  ["GET /api/deployments", "/v1/deployments"],
-  ["GET /api/deployments/:id", "/v1/deployments/:id"],
-  ["GET /api/deployments/:id/share", "/v1/deployments/:id/share"],
-  ["POST /api/deployments/:id/share", "/v1/deployments/:id/share"],
-  ["POST /api/deployments/:id/display-name", "/v1/deployments/:id/display-name"],
-  ["POST /api/deployments/:id/name", "/v1/deployments/:id/name"],
-  ["POST /api/deployments/:id/embed-ancestors", "/v1/deployments/:id/embed-ancestors"],
-  ["POST /api/deployments/:id/archive", "/v1/deployments/:id/archive"],
-  ["POST /api/deployments/:id/restore", "/v1/deployments/:id/restore"],
+  ["GET /api/apps", "/v1/apps"],
+  ["GET /api/apps/:id", "/v1/apps/:id"],
+  ["GET /api/shares/:type/:id", "/v1/shares/:type/:id"],
+  ["POST /api/shares/:type/:id", "/v1/shares/:type/:id"],
+  ["POST /api/apps/:id/display-name", "/v1/apps/:id/display-name"],
+  ["POST /api/apps/:id/name", "/v1/apps/:id/name"],
+  ["POST /api/apps/:id/embed-ancestors", "/v1/apps/:id/embed-ancestors"],
+  ["POST /api/apps/:id/archive", "/v1/apps/:id/archive"],
+  ["POST /api/apps/:id/restore", "/v1/apps/:id/restore"],
   ["POST /api/webhooks", "/v1/webhooks"],
+  ["POST /api/webhooks/:id/update", "/v1/webhooks/:id/update"],
   ["POST /api/webhooks/:id/disable", "/v1/webhooks/:id/disable"],
   ["POST /api/webhooks/:id/enable", "/v1/webhooks/:id/enable"],
   ["POST /api/blobs", "/v1/web/blobs"],
@@ -251,9 +255,11 @@ function misconfiguration(deps: BrowserLaneDeps): string | null {
   return null;
 }
 
-async function isAdmin(deps: ServerDeps, principalId: string): Promise<boolean> {
+async function isAdmin(deps: ServerDeps, tenant: Tenant | undefined, principalId: string): Promise<boolean> {
   if (!deps.admin || !(await activePrincipal(deps, principalId))) return false;
-  return (await deps.admin.adminStatusOf({ id: principalId, type: "internal" })).isAdmin;
+  if (!tenant) throw new Error("No tenant is bound to this request");
+  const status = await deps.admin.adminStatusOf(tenant, { id: principalId, type: "internal" });
+  return status.isAdmin && status.role !== "owner";
 }
 
 export async function browserIdentity(
@@ -261,6 +267,7 @@ export async function browserIdentity(
   method: string,
   deps: ServerDeps,
   embeddable: boolean,
+  tenant: Tenant | undefined,
 ): Promise<PortalIdentity | BrowserRefusal> {
   const now = Date.now();
   const problem = misconfiguration(deps);
@@ -279,7 +286,7 @@ export async function browserIdentity(
   );
   if (!session)
     return { status: 401, error: "unauthorized", message: "a sign-in session for this organization is required" };
-  if ((session.t ?? bootTenant()) !== boundTenant())
+  if ((session.t ?? bootTenant()) !== tenant?.id)
     return { status: 401, error: "unauthorized", message: "a sign-in session for this organization is required" };
   if (session.appOnly)
     return { status: 403, error: "app_only_session", message: "this sign-in only permits access to shared apps" };
@@ -294,7 +301,7 @@ export async function browserIdentity(
   const imp = foreign
     ? null
     : impersonationFor({ sub, org: session.org }, cookies, deriveKey(secret, "portal.impersonate.v1"), now);
-  const target = imp && (await isAdmin(deps, sub)) ? imp.target : null;
+  const target = imp && (await isAdmin(deps, tenant, sub)) ? imp.target : null;
   return {
     p: target ?? sub,
     authenticatedAs: session.sub,
@@ -304,7 +311,7 @@ export async function browserIdentity(
   };
 }
 
-export function withBrowserActor(
+export function withRouteActor(
   field: Route["actor"],
   req: IncomingMessage,
   url: URL,

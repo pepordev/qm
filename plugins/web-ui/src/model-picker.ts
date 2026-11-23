@@ -14,12 +14,12 @@ import {
 } from "./model-options.ts";
 import { modelSupportsFastMode } from "./pi-models.ts";
 import {
-  LOADOUT_CAP,
   isUltrafastModel,
   ultrafastChoice,
   effortLevelsForModel,
   presetModelId,
   modelLoadoutOptions,
+  groupModelsByProvider,
   type LoadoutEntry,
 } from "./composer-loadout.ts";
 import { tip } from "./tooltip.ts";
@@ -27,6 +27,8 @@ import { isPhone } from "./viewport.ts";
 import { burstEffortConfetti } from "./effort-confetti.ts";
 
 const EFFORT_PEAK_FLOOR = EFFORT_LEVELS.findIndex((option) => option.value === "xhigh");
+
+const GROUP_PREVIEW = 4;
 
 function effortText(level: EffortLevel | string): TemplateResult | string {
   const label = effortLabel(level as EffortLevel);
@@ -55,6 +57,7 @@ interface ModelPickerBindings<T> {
     entries(selected: ModelOption): LoadoutEntry[];
     save(entries: LoadoutEntry[]): void;
     add(option: ModelOption, target: T): void;
+    removesSelected?: boolean;
   };
   catalog?: ModelCatalog;
   activeEntry(selected: ModelOption): LoadoutEntry;
@@ -84,6 +87,7 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
   const loadoutMenuId = `model-picker-${crypto.randomUUID()}`;
   let loadoutSection: "effort" | "add" | null = null;
   let loadoutSectionHovered = false;
+  const expandedGroups = new Set<string>();
   let loadoutCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   const catalog: ModelCatalog = bindings.catalog ?? {
@@ -110,17 +114,22 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
     focusSpeedControl("Fast");
   }
 
-  function removeLoadoutEntry(value: string, selected: ModelOption): void {
-    if (value === activeLoadoutEntry(selected).value) return;
+  function removeLoadoutEntry(value: string, selected: ModelOption, agent: T): void {
     const entries = seededLoadout(selected);
     const index = entries.findIndex((entry) => entry.value === value);
     const next = entries.filter((entry) => entry.value !== value);
+    const neighbor = Math.max(0, Math.min(index, next.length - 1));
+    if (value === activeLoadoutEntry(selected).value) {
+      const successor = next[neighbor];
+      if (!successor || !presets?.removesSelected) return;
+      applyLoadout(successor, agent);
+    }
     presets?.save(next);
     bindings.redraw();
     placeLoadout();
     requestAnimationFrame(() => {
       const rows = bindings.host()?.querySelectorAll<HTMLButtonElement>(".loadout-pick");
-      rows?.[Math.max(0, Math.min(index, next.length - 1))]?.focus();
+      rows?.[neighbor]?.focus();
     });
   }
 
@@ -139,7 +148,12 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
     >`;
   }
 
-  function loadoutRow(entry: LoadoutEntry, selected: ModelOption, agent: T): TemplateResult | typeof nothing {
+  function loadoutRow(
+    entry: LoadoutEntry,
+    selected: ModelOption,
+    agent: T,
+    onlyPreset: boolean,
+  ): TemplateResult | typeof nothing {
     const option = catalog.options().find((option) => option.value === entry.value);
     if (!option) return nothing;
     const active = entry.value === activeLoadoutEntry(selected).value;
@@ -209,13 +223,13 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
       }
       ${isDefault && !canMakeDefault ? html`<span class="loadout-default-star" role="img" aria-label="My default" ${tip("My default")}>${icon(Star, 14)}</span>` : nothing}
       ${
-        !active && presets
+        presets && (!active || (presets.removesSelected && !onlyPreset))
           ? html`<button
               class="loadout-remove"
               type="button"
               aria-label=${`Remove ${modelLabel(option)} from presets`}
               ${tip("Remove from presets")}
-              @click=${() => removeLoadoutEntry(entry.value, selected)}
+              @click=${() => removeLoadoutEntry(entry.value, selected, agent)}
             >
               ${icon(X, 14)}
             </button>`
@@ -256,6 +270,7 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
     cancelLoadoutClose();
     if (loadoutSection === section && !keyboard) return;
     loadoutSection = section;
+    expandedGroups.clear();
     bindings.redraw();
     placeLoadout();
     if (keyboard)
@@ -353,24 +368,58 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
                   }}
                 />
               </label>
-              ${addable.map(
-                (option) =>
-                  html`<button
-                    class="menu-option"
-                    type="button"
-                    role="menuitem"
-                    aria-label=${`Add ${modelLabel(option)} to presets`}
-                    @click=${() => {
-                      dismissSelection();
-                      presets?.add(option, agent);
-                    }}
-                  >
-                    ${modelGlyph(option)}<span class="menu-option-copy"
-                      ><span>${modelLabel(option)}</span
-                      >${isUltrafastModel(option.model.id) ? html`<span class="loadout-meta">Ultrafast · 6× cost</span>` : nothing}</span
-                    ><span class="loadout-add-label" aria-hidden="true">Add</span>
-                  </button>`,
-              )}
+              ${groupModelsByProvider(addable).map((group) => {
+                const collapsed = !query && !expandedGroups.has(group.label);
+                const shown = collapsed ? group.options.slice(0, GROUP_PREVIEW) : group.options;
+                const hidden = group.options.length - shown.length;
+                return html`<div class="loadout-head loadout-group-head" role="presentation">${group.label}</div>
+                  ${shown.map(
+                    (option) =>
+                      html`<button
+                        class="menu-option"
+                        type="button"
+                        role="menuitem"
+                        aria-label=${`Add ${modelLabel(option)} to presets`}
+                        data-model=${option.value}
+                        @click=${() => {
+                          dismissSelection();
+                          presets?.add(option, agent);
+                        }}
+                      >
+                        ${modelGlyph(option)}<span class="menu-option-copy"
+                          ><span>${modelLabel(option)}</span
+                          >${isUltrafastModel(option.model.id) ? html`<span class="loadout-meta">Ultrafast · 6× cost</span>` : nothing}</span
+                        ><span class="loadout-add-label" aria-hidden="true">Add</span>
+                      </button>`,
+                  )}
+                  ${
+                    hidden > 0
+                      ? html`<button
+                          class="menu-option loadout-more"
+                          type="button"
+                          role="menuitem"
+                          aria-label=${`Show ${hidden} more ${group.label} models`}
+                          @click=${() => {
+                            expandedGroups.add(group.label);
+                            bindings.redraw();
+                            positionLoadout();
+                            const next = group.options[GROUP_PREVIEW];
+                            if (next)
+                              requestAnimationFrame(() =>
+                                bindings
+                                  .host()
+                                  ?.querySelector<HTMLElement>(
+                                    `.loadout-submenu [data-model="${CSS.escape(next.value)}"]`,
+                                  )
+                                  ?.focus(),
+                              );
+                          }}
+                        >
+                          ${hidden} more ${icon(ChevronRight, 13)}
+                        </button>`
+                      : nothing
+                  }`;
+              })}
               ${addable.length ? nothing : html`<div class="loadout-empty">No models found</div>`}`
           : nothing
       }
@@ -393,6 +442,7 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
     const fastAvailable = !!choice && (!ultrafastOn || !!ultrafastTarget) && modelSupportsFast;
     const fastOn = fastAvailable && effectiveFastMode();
     const speedLabel = (ultrafastOn && ", Ultrafast") || (fastOn && ", Fast") || "";
+    const speedTip = ultrafastOn ? "Ultrafast" : "";
     const settingLabel = choice ? modelLabel(choice) : (bindings.emptyLabel ?? "Choose model");
     const settingAria = choice
       ? `Model: ${settingLabel}, ${effortLabel(composerState.effortLevel)} effort${speedLabel}`
@@ -427,13 +477,13 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
       }}
     >
       <button
-        class="menu-button loadout-button ${ultrafastOn ? "ultrafast-active" : ""}"
+        class="menu-button loadout-button"
         data-focus-key=${`${loadoutMenuId}-trigger`}
         type="button"
         aria-label=${triggerLabel}
         ${tip((target) => {
-          if (!target.closest(".split-canvas:not(.single-pane)")) return routedTip;
-          return target.querySelector(".menu-label")?.getClientRects().length ? "" : routedTip || triggerLabel;
+          if (!target.closest(".split-canvas:not(.single-pane)")) return routedTip || speedTip;
+          return target.querySelector(".menu-label")?.getClientRects().length ? speedTip : routedTip || triggerLabel;
         })}
         aria-haspopup="menu"
         aria-expanded=${open ? "true" : "false"}
@@ -464,7 +514,7 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
       >
         <span class="menu-label">${routed ? routedName : settingLabel}</span>
         ${suffix ? html`<span class="menu-suffix">${suffix}</span>` : nothing}
-        ${ultrafastOn ? html`<span class="loadout-ultrafast-badge">${icon(Zap, 12)} Ultrafast</span>` : nothing}
+        ${ultrafastOn ? html`<span class="loadout-ultrafast-badge">${icon(Zap, 13)}</span>` : nothing}
         ${fastOn ? html`<span class="loadout-bolt">${icon(Zap, 13)}</span>` : nothing}${icon(ChevronDown, 13)}
       </button>
       ${
@@ -490,13 +540,12 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
             >
               <div class="loadout-panel">
                 ${presets ? html`<div class="loadout-head">Presets</div>` : nothing}
-                <div class="loadout-list">${entries.map((entry) => loadoutRow(entry, selected, agent))}</div>
+                <div class="loadout-list">
+                  ${entries.map((entry) => loadoutRow(entry, selected, agent, entries.length === 1))}
+                </div>
                 ${
                   presets
-                    ? html`<div
-                        class="loadout-submenu-anchor"
-                        ${tip(entries.length >= LOADOUT_CAP ? "Remove a preset to add another." : "")}
-                      >
+                    ? html`<div class="loadout-submenu-anchor">
                         <button
                           class="loadout-add ${loadoutSection === "add" ? "open" : ""}"
                           type="button"
@@ -504,9 +553,8 @@ export function createModelPicker<T>(bindings: ModelPickerBindings<T>) {
                           data-loadout-section="add"
                           aria-haspopup="menu"
                           aria-expanded=${loadoutSection === "add" ? "true" : "false"}
-                          ?disabled=${entries.length >= LOADOUT_CAP}
                           @mouseenter=${() => {
-                            if (isPhone() || entries.length >= LOADOUT_CAP) return;
+                            if (isPhone()) return;
                             loadoutSectionHovered = true;
                             openLoadoutSection("add");
                           }}

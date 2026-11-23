@@ -2,6 +2,7 @@ import type { Principal, TurnRequest } from "../types.ts";
 import { ambientActor, scopeId } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import { swallowAs } from "../util/errors.ts";
+import { ownsWebThread } from "../directory/person.ts";
 import { rosterAdmits } from "../resolution/scope-membership.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
@@ -10,9 +11,7 @@ import type { AppDeps } from "./app-types.ts";
 import type { AppHelpers } from "./app-helpers.ts";
 
 interface ProjectAccess {
-  /** Group ref of the project (`project:<id>`), the key for roster version checks. */
   ref: string;
-  /** Project chats only: the roster is the audience. A home channel keeps its Slack audience. */
   audience?: Principal[];
   name?: string;
   version: string;
@@ -46,9 +45,6 @@ async function projectAccess(deps: AppDeps, ref: string, actor: Principal): Prom
   };
 }
 
-// A thread in a project's Slack home channel runs in the project. The author and everyone in the
-// Slack conversation must be on the project roster; the ambient worker is admitted when the whole
-// channel is. One on-demand roster sync runs before refusing, so a fresh channel join is not lost.
 async function homeChannelAccess(
   deps: AppDeps,
   h: AppHelpers,
@@ -136,7 +132,7 @@ export async function conversationWriteAccess(
     if (existing.scopeId !== claimed) return { ok: false, reason: "that conversation lives in a different context" };
     if (!(await h.mayWriteSession(actor.id, existing)))
       return { ok: false, reason: "you can't continue that conversation from the web" };
-  } else if (threadRef.startsWith("web:") && !threadRef.startsWith(`web:${actor.id}:`)) {
+  } else if (threadRef.startsWith("web:") && !ownsWebThread(threadRef, actor.id)) {
     return { ok: false, reason: "you can only start a new conversation on your own thread" };
   }
   return access;

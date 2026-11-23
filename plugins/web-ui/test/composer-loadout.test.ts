@@ -3,6 +3,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import {
   effortLevelsForModel,
+  groupModelsByProvider,
   loadoutActions,
   loadLoadout,
   ultrafastChoice,
@@ -14,26 +15,23 @@ import {
 } from "../src/composer-loadout.ts";
 import type { ModelOption } from "../src/model-options.ts";
 
-test("saved loadouts migrate harness prefixes once across default and account preferences", () => {
+test("saved loadouts migrate harness prefixes once and keep every model across default and account preferences", () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: dom.window.localStorage });
   try {
     for (const key of ["web-ui:loadout", "web-ui:loadout:account:a", "web-ui:loadout:account:b"]) {
+      const others = ["provider:model", "c", "d", "e", "f", "g", "h"].map((id) => entry(id, "medium"));
       localStorage.setItem(
         key,
         JSON.stringify([
           entry("pi:alpha", "high", true),
           entry("claude:alpha", "low"),
           entry("pi:gpt-6.1-sol-ultrafast", "xhigh"),
-          entry("provider:model", "medium"),
+          ...others,
         ]),
       );
-      const expected = [
-        entry("alpha", "high", true),
-        entry("gpt-6.1-sol-ultrafast", "xhigh"),
-        entry("provider:model", "medium"),
-      ];
+      const expected = [entry("alpha", "high", true), entry("gpt-6.1-sol-ultrafast", "xhigh"), ...others];
       assert.deepEqual(loadLoadout(key), expected);
       assert.deepEqual(JSON.parse(localStorage.getItem(key)!), expected);
       assert.deepEqual(loadLoadout(key), expected);
@@ -90,14 +88,14 @@ test("invalid persistence cannot create a loadout or invent an effort level", ()
   );
 });
 
-test("persistence keeps the first valid model settings and eight unique models in order", () => {
+test("persistence keeps the first valid model settings and every unique model in order", () => {
   const saved = [
     entry("first", "high", true),
     entry("second", "medium"),
     entry("first", "low"),
     ...["third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"].map((id) => entry(id)),
   ];
-  assert.deepEqual(parseLoadout(JSON.stringify(saved)), [saved[0], saved[1], ...saved.slice(3, 9)]);
+  assert.deepEqual(parseLoadout(JSON.stringify(saved)), [saved[0], saved[1], ...saved.slice(3)]);
 });
 
 test("model identity preserves colon-containing model ids", () => {
@@ -120,11 +118,11 @@ test("reconciliation never restores an unavailable active model", () => {
   assert.deepEqual(reconcileLoadout(saved, [], saved[0]!), []);
 });
 
-test("a new active model remains selectable even when eight saved models fill the loadout", () => {
+test("a new active model joins the loadout without displacing any saved model", () => {
   const saved = ["one", "two", "three", "four", "five", "six", "seven", "eight"].map((id) => entry(id));
   const active = entry("nine", "xhigh", true);
   const options = [...saved, active].map(({ value }) => option(value));
-  assert.deepEqual(reconcileLoadout(saved, options, active), [...saved.slice(0, 7), active]);
+  assert.deepEqual(reconcileLoadout(saved, options, active), [...saved, active]);
   assert.deepEqual(reconcileLoadout([], options, active), [active]);
 });
 
@@ -139,11 +137,11 @@ test("editing a setup preserves order and other models' independent effort and f
   assert.deepEqual(parseLoadout(JSON.stringify(next)), next);
 });
 
-test("adding at capacity preserves the newly selected model and never duplicates an existing setup", () => {
+test("adding appends the newly selected model and never duplicates an existing setup", () => {
   const saved = ["one", "two", "three", "four", "five", "six", "seven", "eight"].map((id) => entry(id));
   const active = entry("nine", "xhigh", true);
-  assert.deepEqual(upsertLoadout(saved, active), [...saved.slice(0, 7), active]);
-  assert.deepEqual(upsertLoadout([...saved, active], active), [...saved.slice(0, 7), active]);
+  assert.deepEqual(upsertLoadout(saved, active), [...saved, active]);
+  assert.deepEqual(upsertLoadout([...saved, active], active), [...saved, active]);
   const updated = entry(saved[1]!.value, "max", true);
   assert.deepEqual(upsertLoadout(saved, updated), [saved[0], updated, ...saved.slice(2)]);
   assert.deepEqual(upsertLoadout([saved[0]!, saved[0]!], updated), [saved[0], updated]);
@@ -203,3 +201,29 @@ for (const modelId of ["gpt-6-astra", "gpt-6.1-sol"]) {
     assert.deepEqual(current, entry(base.value, "high", false));
   });
 }
+
+test("picker models group by provider label, branded providers first and the rest A-Z, keeping order inside groups", () => {
+  const as = (id: string, groupLabel: string, provider: string, displayProvider?: string): ModelOption => {
+    const base = option(id);
+    return { ...base, groupLabel, model: { ...base.model, provider }, ...(displayProvider ? { displayProvider } : {}) };
+  };
+  const groups = groupModelsByProvider([
+    as("custom", "Abliteration", "abliteration"),
+    as("gateway/router/grok", "Gateway", "qm:gateway"),
+    as("gateway/router/gemini-flash", "Google", "qm:gateway", "google"),
+    as("sonnet", "Anthropic", "anthropic"),
+    as("gpt-sol", "OpenAI", "openai"),
+    as("gateway/claude-opus", "Anthropic", "qm:gateway", "anthropic"),
+    as("gateway/bedrock/glm", "Gateway", "qm:gateway"),
+  ]);
+  assert.deepEqual(
+    groups.map(({ label, options }) => [label, options.map(({ value }) => value)]),
+    [
+      ["Anthropic", ["sonnet", "gateway/claude-opus"]],
+      ["OpenAI", ["gpt-sol"]],
+      ["Google", ["gateway/router/gemini-flash"]],
+      ["Abliteration", ["custom"]],
+      ["Gateway", ["gateway/router/grok", "gateway/bedrock/glm"]],
+    ],
+  );
+});

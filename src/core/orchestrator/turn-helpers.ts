@@ -8,15 +8,16 @@ import type {
   TurnRequest,
   ActorAssertion,
 } from "../../types.ts";
-import { boundWebhook } from "../turn-origin.ts";
-import { isAgentReply, isOverheard, isUserItem, type Item, proseText } from "../../sessions/items.ts";
+import { isAgentReply, isHidden, isOverheard, isUserItem, type Item, proseText } from "../../sessions/items.ts";
 import type { DeliveryStore } from "../../delivery/delivery-store.ts";
 import type { SkillBundle, SkillBundleStore } from "../../skills/skill-bundle-store.ts";
 import type { SkillResolution } from "../../skills/skill-store.ts";
 import { hostMatches } from "../../resolution/egress-policy.ts";
 import { swallow } from "../../util/errors.ts";
 import { hashId } from "../../util/crypto.ts";
-import type { OrchestratorInput } from "./types.ts";
+import type { PersonaForTurn } from "../../personas/persona-service.ts";
+import { deliveryMenu } from "./prompt-blocks.ts";
+import type { OrchestratorDeps, OrchestratorInput } from "./types.ts";
 
 export const MAX_AUTO_ATTACHMENT_SCREEN_BYTES = 12_000;
 
@@ -116,19 +117,32 @@ export function visibleTitleEntryText(item: Item): string | undefined {
   return value?.trim() || undefined;
 }
 
-export function renderTitleTranscript(items: Item[]): string {
-  const lines: string[] = [];
+function* visibleTurnTexts(items: Item[]): Generator<{ role: "User" | "Assistant"; text: string }> {
   for (const e of items) {
     if (!isUserItem(e) && !isAgentReply(e)) continue;
-    if (isOverheard(e)) continue;
+    if (isOverheard(e) || isHidden(e)) continue;
     const raw = visibleTitleEntryText(e);
-    if (!raw) continue;
-    const text = isUserItem(e) ? stripTurnBoilerplate(raw) : raw;
-    if (!text) continue;
-    lines.push(`${isUserItem(e) ? "User" : "Assistant"}:\n${text}`);
+    const text = raw && isUserItem(e) ? stripTurnBoilerplate(raw) : raw;
+    if (text) yield { role: isUserItem(e) ? "User" : "Assistant", text };
+  }
+}
+
+export function renderTitleTranscript(items: Item[]): string {
+  const lines: string[] = [];
+  for (const { role, text } of visibleTurnTexts(items)) {
+    lines.push(`${role}:\n${text}`);
     if (lines.length >= 6) break;
   }
   return lines.join("\n\n");
+}
+
+export function renderNextPromptTranscript(items: Item[]): string | undefined {
+  const turns = [...visibleTurnTexts(items)];
+  const reply = turns.at(-1);
+  if (reply?.role !== "Assistant") return undefined;
+  const asked = turns.findLast((turn) => turn.role === "User");
+  const lines = [...(asked ? [`User:\n${asked.text}`] : []), `Assistant:\n${reply.text}`];
+  return `<conversation>\n${lines.join("\n\n")}\n</conversation>`;
 }
 
 const DELIVERY_NOTE_ITEM_MAX_CHARS = 200;
@@ -173,7 +187,6 @@ export function replayableRequest(input: OrchestratorInput): TurnRequest {
     ...(input.delegatingRunId ? { delegatingRunId: input.delegatingRunId } : {}),
     ...(input.scopeVersion ? { scopeVersion: input.scopeVersion } : {}),
     ...(input.deliveryTarget ? { deliveryTarget: input.deliveryTarget } : {}),
-    ...(input.deliveryWebhook ? { deliveryWebhook: input.deliveryWebhook } : {}),
     ...(input.deliveryCandidates?.length ? { deliveryCandidates: input.deliveryCandidates } : {}),
     actor: principalAssertion(input.actor),
     conversation: {
@@ -197,6 +210,7 @@ export function replayableRequest(input: OrchestratorInput): TurnRequest {
     ...(input.detectContext ? { detectContext: input.detectContext } : {}),
     ...(input.detectOpener ? { detectOpener: input.detectOpener } : {}),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    ...(input.inboundNotes?.length ? { inboundNotes: input.inboundNotes } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
     ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
@@ -208,6 +222,7 @@ export function replayableRequest(input: OrchestratorInput): TurnRequest {
     ...(input.surfaceTools ? { surfaceTools: true } : {}),
     ...(input.addressed ? { addressed: true } : {}),
     ...(input.envelopeWrapped ? { envelopeWrapped: true } : {}),
+    ...(input.liveReplies ? { liveReplies: true } : {}),
     ...(input.displayText ? { displayText: input.displayText } : {}),
     ...(typeof input.turnWallClockMs === "number" ? { turnWallClockMs: input.turnWallClockMs } : {}),
     ...(input.timezone ? { timezone: input.timezone } : {}),
@@ -272,14 +287,10 @@ export function replaceThreadSegment(target: string, threadTs: string): string {
 }
 
 export function deliveryCandidatesFor(
-  request: Pick<
-    Partial<TurnRequest>,
-    "surface" | "deliveryTarget" | "deliveryCandidates" | "deliveryWebhook" | "origin" | "approval"
-  >,
+  request: Pick<Partial<TurnRequest>, "surface" | "deliveryTarget" | "deliveryCandidates">,
   sessionScopeId: ScopeId,
 ): { candidates: CandidateDestination[]; defaultKey?: string } {
   const { surface, deliveryTarget, deliveryCandidates: surfaceCandidates } = request;
-  const deliveryWebhook = boundWebhook(request)?.webhook;
   if (!surface) return { candidates: [] };
   let raw: { target: string; label: string }[] = [];
   if (surfaceCandidates && surfaceCandidates.length > 0) raw = surfaceCandidates;
@@ -291,14 +302,51 @@ export function deliveryCandidatesFor(
     if (seen.has(key)) continue;
     seen.add(key);
     candidates.push({
-      type: deliveryWebhook ? "webhook" : surface,
+      type: surface,
       target: c.target,
       audienceScopeId: sessionScopeId,
       key,
       label: c.label,
-      ...(deliveryWebhook ? { webhook: deliveryWebhook } : {}),
     });
   }
   const defaultKey = candidates.find((c) => c.target === deliveryTarget)?.key ?? candidates[0]?.key;
   return { candidates, ...(defaultKey ? { defaultKey } : {}) };
+}
+
+export function resolveTurnDelivery(turn: {
+  deps: Pick<OrchestratorDeps, "signingSecret" | "apiBaseUrl">;
+  input: OrchestratorInput;
+  scopeId: ScopeId;
+  persona: PersonaForTurn | null;
+}) {
+  const { deps, input, scopeId, persona } = turn;
+  const delivery = deliveryCandidatesFor(input, scopeId);
+  if (input.surfaceOrigin)
+    for (const candidate of delivery.candidates)
+      candidate.account = { id: input.surfaceOrigin.author.account, workspace: input.surfaceOrigin.workspace };
+  const defaultCandidate = delivery.candidates.find((c) => c.key === delivery.defaultKey);
+  let defaultDestination: Destination | undefined;
+  if (defaultCandidate) {
+    defaultDestination = {
+      type: defaultCandidate.type,
+      target: defaultCandidate.target,
+      ...(defaultCandidate.account ? { account: defaultCandidate.account } : {}),
+      ...(defaultCandidate.audienceScopeId ? { audienceScopeId: defaultCandidate.audienceScopeId } : {}),
+    };
+  } else if (input.surfaceTools && input.origin.kind === "automation" && input.origin.destination) {
+    defaultDestination = input.origin.destination;
+  }
+  const wornPersona = persona
+    ? {
+        id: persona.persona.id,
+        name: persona.persona.name,
+        ...(persona.persona.icon ? { icon: persona.persona.icon } : {}),
+      }
+    : undefined;
+  if (defaultDestination && wornPersona) defaultDestination = { ...defaultDestination, persona: wornPersona };
+  const cronBlock =
+    delivery.candidates.length > 1 && deps.signingSecret && deps.apiBaseUrl
+      ? `\n\n${deliveryMenu(delivery.candidates, delivery.defaultKey)}`
+      : "";
+  return { delivery, defaultDestination, wornPersona, cronBlock };
 }

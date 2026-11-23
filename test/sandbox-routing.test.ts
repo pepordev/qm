@@ -15,6 +15,7 @@ import type {
   ProvisionOptions,
 } from "../src/sandbox/sandbox.ts";
 import type { ScopeId } from "../src/types.ts";
+import { probedCommand } from "./support/probed-command.ts";
 
 type Fake = Sandbox & { calls: string[]; provisioned: Array<{ owner: string; opts?: ProvisionOptions }> };
 
@@ -32,7 +33,7 @@ function fakeBackend(name: string): Fake {
       return { id: `${name}-box`, rootDir: `/${name}/workspace` };
     },
     async run(_h, command): Promise<ExecResult> {
-      calls.push(`run:${command}`);
+      calls.push(`run:${probedCommand(command)}`);
       return { stdout: name, stderr: "", code: 0, timedOut: false };
     },
     async teardown() {
@@ -376,52 +377,4 @@ test("computer status/restart on a backend without them is a typed refusal", asy
   });
   await assert.rejects(async () => router.computerStatus!("personal:a"), CapabilityUnsupportedError);
   await assert.rejects(async () => router.restartComputer!("personal:a"), CapabilityUnsupportedError);
-});
-
-for (const combined of [true, false]) {
-  test(`cleanup and listing share one resource lock (provider combined=${combined})`, async () => {
-    const backend = fakeBackend("sprites");
-    const resources = stubResources({});
-    const calls: string[] = [];
-    backend.removeDir = async (_h, path) => {
-      assert.ok(resources.isLocked());
-      calls.push(`remove:${path}`);
-    };
-    backend.listDir = async (_h, path) => {
-      assert.ok(resources.isLocked());
-      calls.push(`list:${path}`);
-      return ["keep/file"];
-    };
-    if (combined)
-      backend.removeDirAndList = async (_h, remove, list) => {
-        assert.ok(resources.isLocked());
-        calls.push(`combined:${remove}:${list}`);
-        return ["keep/file"];
-      };
-    const router = createSandboxRouter({ backends: { sprites: backend }, defaultBackend: "sprites", resources });
-    assert.deepEqual(
-      await router.removeDirAndList!(
-        { id: "box", rootDir: "/workspace", backend: "sprites", resourceId: "resource" },
-        "old",
-        "keep",
-      ),
-      ["keep/file"],
-    );
-    assert.equal(resources.locks.length, 1);
-    assert.deepEqual(calls, combined ? ["combined:old:keep"] : ["remove:old", "list:keep"]);
-  });
-}
-
-test("removeDirAndList keeps the removal strict but treats a failed listing as nothing to clean", async () => {
-  const r = resource("r1", "sprites");
-  const { router, sprites } = build({ "personal:a": r });
-  const h = await router.provision("personal:a");
-  sprites.listDir = async () => {
-    throw new Error("find: Permission denied");
-  };
-  assert.deepEqual(await router.removeDirAndList!(h, "turn/current", "turn"), []);
-  sprites.removeDir = async () => {
-    throw new Error("rm: read-only file system");
-  };
-  await assert.rejects(router.removeDirAndList!(h, "turn/current", "turn"), /read-only file system/);
 });

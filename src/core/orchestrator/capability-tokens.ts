@@ -10,10 +10,12 @@ import {
   mintCapabilityToken,
   type CapabilityClaims,
 } from "../../auth/capability-token.ts";
+import type { AdminRole } from "../../admin/admin-grant-store.ts";
 import type { MemoryPolicy } from "../../memory/policy.ts";
 import type { resolveTurnContext } from "../../resolution/turn-context.ts";
 import type { EgressPolicy, ScopeId, Session } from "../../types.ts";
-import { swallowAs } from "../../util/errors.ts";
+import { ambientTenant } from "../../tenants/context.ts";
+import { swallow } from "../../util/errors.ts";
 import { trimTrailingSlashes } from "../../util/text.ts";
 import type { SystemContextBlocks } from "./prompt-blocks.ts";
 import { egressClaimAllowingControlPlane, type deliveryCandidatesFor } from "./turn-helpers.ts";
@@ -35,7 +37,7 @@ export interface CapabilityTurn {
   allInternal: boolean;
   liveTurn: boolean;
   liveAuthorTurn: boolean;
-  automatedTurn: boolean;
+  triggeredTurn: boolean;
   actAsActor: boolean;
   useMemory: boolean;
   memoryPolicy: MemoryPolicy;
@@ -80,7 +82,9 @@ export async function mintTurnCapabilities(turn: CapabilityTurn) {
     ...(input.botActor ? { botActor: true } : {}),
     ...(actAsActor ? { actAsActor: true } : {}),
   };
-  const { actorIsOrgAdmin, orgMemoryWrite, controlClaims } = await mintControlPlaneTokens(
+  const tenant = ambientTenant();
+  const { actorIsOrgAdmin, actorAdminRole, orgMemoryWritable, controlClaims } = await mintControlPlaneTokens(
+    tenant,
     turn,
     scopeAttestation,
     sandboxTokenExpiry,
@@ -100,10 +104,20 @@ export async function mintTurnCapabilities(turn: CapabilityTurn) {
       deps.capabilityTokenCompression,
     );
   };
-  return { actorIsOrgAdmin, orgMemoryWrite, controlClaims, sandboxTokenExpiry, scopeAttestation, egressTokenForPolicy };
+  return {
+    actorIsOrgAdmin,
+    actorAdminRole,
+    orgMemoryWritable,
+    tenant,
+    controlClaims,
+    sandboxTokenExpiry,
+    scopeAttestation,
+    egressTokenForPolicy,
+  };
 }
 
 async function mintControlPlaneTokens(
+  tenant: ReturnType<typeof ambientTenant>,
   turn: CapabilityTurn,
   scopeAttestation: Omit<CapabilityClaims, "exp">,
   sandboxTokenExpiry: number,
@@ -120,7 +134,7 @@ async function mintControlPlaneTokens(
     allInternal,
     liveTurn,
     liveAuthorTurn,
-    automatedTurn,
+    triggeredTurn,
     useMemory,
     memoryPolicy,
     memoryScopeId,
@@ -138,25 +152,29 @@ async function mintControlPlaneTokens(
   } = turn;
   const securityPolicy = resolution.securityPolicy;
   let actorIsOrgAdmin = false;
+  let actorAdminRole: AdminRole | undefined;
   let orgMemoryWrite: ScopeId | undefined;
+  const orgMemoryWritable = useMemory && memoryPolicy.capture !== "off" && resolution.orgScopeId !== memoryScopeId;
   let controlClaims: CapabilityClaims | undefined;
+  const presence = { ...(liveAuthorTurn ? { liveAuthor: true } : {}), ...(triggeredTurn ? { triggered: true } : {}) };
+  const runBinding = {
+    ...(input.runId ? { runId: input.runId } : {}),
+    runAttempt: input.attempt,
+    runLeaseToken: input.runLeaseToken,
+    threadRef: conversation.threadRef,
+  };
   if (!strictReadOnly && deps.signingSecret && deps.apiBaseUrl) {
     const destination = defaultDestination;
     connectorEnv.AGENT_API_URL = deps.apiBaseUrl;
-    if (deps.admin && liveAuthorTurn) {
-      const status = await deps.admin
-        .adminStatusOf(actor)
-        .catch(swallowAs("orchestrator: admin status for turn", { isAdmin: false }));
-      actorIsOrgAdmin = status.isAdmin;
-      if (
-        actorIsOrgAdmin &&
-        liveTurn &&
-        useMemory &&
-        memoryPolicy.capture !== "off" &&
-        resolution.orgScopeId !== memoryScopeId
-      ) {
-        orgMemoryWrite = resolution.orgScopeId;
+    if (deps.admin && input.botActor !== true && (liveAuthorTurn || liveTurn)) {
+      try {
+        const status = await deps.admin.adminStatusOf(tenant, actor);
+        actorIsOrgAdmin = status.isAdmin;
+        actorAdminRole = status.role;
+      } catch (e) {
+        swallow("orchestrator: admin status for turn", e);
       }
+      if (actorIsOrgAdmin && liveTurn && !triggeredTurn && orgMemoryWritable) orgMemoryWrite = resolution.orgScopeId;
     }
     const memoryClaim = memoryAccess
       ? { ...memoryAccess, read: baseRecallScopes, ...(orgMemoryWrite ? { orgWrite: orgMemoryWrite } : {}) }
@@ -181,16 +199,12 @@ async function mintControlPlaneTokens(
         ? { privateScope: true }
         : {}),
       ...(memoryClaim ? { memory: memoryClaim } : {}),
-      ...(liveAuthorTurn ? { liveAuthor: true } : {}),
-      ...(automatedTurn ? { triggered: true } : {}),
-      ...(!liveTurn && input.unattendedGrants ? { grants: input.unattendedGrants } : {}),
-      ...(input.runId ? { runId: input.runId } : {}),
+      ...presence,
+      ...runBinding,
       sessionId: session.id,
       origin,
-      runAttempt: input.attempt,
-      runLeaseToken: input.runLeaseToken,
-      threadRef: conversation.threadRef,
       ...(turnSurface ? { surface: turnSurface } : {}),
+      ...(input.liveReplies ? { liveReplies: true } : {}),
     };
     connectorEnv.AGENT_API_TOKEN = await mintCapabilityToken(
       controlClaims,
@@ -212,7 +226,7 @@ async function mintControlPlaneTokens(
         deps.capabilitySecret ?? deps.signingSecret,
       );
     }
-    if (deps.sandboxModels && allInternal && securityPolicy.posture !== "strict") {
+    if (allInternal && securityPolicy.posture !== "strict") {
       connectorEnv.MODEL_GATEWAY_URL = `${trimTrailingSlashes(deps.apiBaseUrl)}${SANDBOX_MODEL_PREFIX}`;
       connectorEnv.MODEL_GATEWAY_TOKEN = await mintCapabilityToken(
         { ...scopeAttestation, aud: SANDBOX_MODEL_AUD, exp: sandboxTokenExpiry },
@@ -220,11 +234,13 @@ async function mintControlPlaneTokens(
         deps.capabilityTokenCompression,
       );
       turnContextBlocks["Model access"] =
-        "## Model access\nAn OpenAI-compatible model gateway is at `$MODEL_GATEWAY_URL` in the sandbox; authenticate with `Authorization: Bearer $MODEL_GATEWAY_TOKEN`. `GET $MODEL_GATEWAY_URL/v1/models` lists the usable models. The token is bound to this turn and expires with it; never send it anywhere but the gateway.";
+        "## Model access\nSandbox code can call this company's models through core at `$MODEL_GATEWAY_URL` with `Authorization: Bearer $MODEL_GATEWAY_TOKEN`; `GET $MODEL_GATEWAY_URL/v1/models` lists them. The token expires with this turn; never send it anywhere but `$MODEL_GATEWAY_URL`.";
     }
     connectorEnv.AGENT_OAUTH_CONSENT_TOKEN = await mintCapabilityToken(
       {
         ...scopeAttestation,
+        ...presence,
+        ...runBinding,
         aud: OAUTH_CONSENT_AUD,
         exp: sandboxTokenExpiry,
       },
@@ -232,5 +248,5 @@ async function mintControlPlaneTokens(
       deps.capabilityTokenCompression,
     );
   }
-  return { actorIsOrgAdmin, orgMemoryWrite, controlClaims };
+  return { actorIsOrgAdmin, actorAdminRole, orgMemoryWritable, controlClaims };
 }

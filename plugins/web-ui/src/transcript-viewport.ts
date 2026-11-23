@@ -167,6 +167,19 @@ export function createTranscriptViewport(options: { pinPrompt?: () => boolean } 
   function onClick(event: MouseEvent): void {
     const target = event.target as HTMLElement | null;
     if (target?.nodeType !== 1) return;
+    const disclosure = target.closest("a, button")
+      ? null
+      : target.closest<HTMLElement>(":is(.thinking-row, .work-fold, .stopped-work, .tool-expandable) > summary");
+    if (disclosure && stack?.contains(disclosure) && scroller) {
+      cancelFollow();
+      anchor = {
+        element: disclosure,
+        text: "",
+        row: rowKey(disclosure),
+        offset: disclosure.getBoundingClientRect().top - viewportTop(),
+      };
+      return;
+    }
     const toggle = target.closest<HTMLButtonElement>(".pin-toggle");
     if (!toggle || !prompt?.contains(toggle)) return;
     cancelFollow();
@@ -250,8 +263,6 @@ export function createTranscriptViewport(options: { pinPrompt?: () => boolean } 
     syncPrompt();
   }
 
-  // The block laid out just above the prompt. A steer sits inside the assistant turn behind a
-  // boxless wrapper, so climb out of boxless ancestors and look past boxless siblings.
   function precedingBlock(): Element | null {
     let node: Element | null = prompt;
     while (node && node !== stack) {
@@ -281,7 +292,8 @@ export function createTranscriptViewport(options: { pinPrompt?: () => boolean } 
   function measureRest(promptStyle: CSSStyleDeclaration): void {
     if (!prompt || !content) return;
     remeasure = false;
-    prompt.classList.remove("pin-condensed");
+    const stuck = prompt.classList.contains("stuck");
+    prompt.classList.remove("pin-condensed", "stuck");
     prompt.style.removeProperty("--pin-content-max");
     prompt.style.setProperty("--pin-rest-height", "0px");
     contentMax = "";
@@ -293,6 +305,7 @@ export function createTranscriptViewport(options: { pinPrompt?: () => boolean } 
         ? 0
         : (parseFloat(promptStyle.paddingTop) || 0) + (parseFloat(promptStyle.paddingBottom) || 0));
     prompt.style.setProperty("--pin-rest-height", `${Math.max(0, inner)}px`);
+    prompt.classList.toggle("stuck", stuck);
     const contentStyle = getComputedStyle(content);
     const lineHeight = parseFloat(contentStyle.lineHeight) || (parseFloat(contentStyle.fontSize) || 0) * 1.5;
     condensedContent = CONDENSED_LINES * lineHeight;
@@ -497,8 +510,6 @@ export function createTranscriptViewport(options: { pinPrompt?: () => boolean } 
       if (stack) observer?.observe(stack);
     }
     const nextPins = scroller?.querySelector<HTMLElement>(".pinned-strip") ?? null;
-    // The latest prompt may be a steer, which renders inside the running assistant turn rather
-    // than as its own row in the stack; it still earns the sticky treatment.
     const prompts = stack?.querySelectorAll<HTMLElement>(":scope > .user-row, .inline-steer > .user-row");
     const pinPrompt = options.pinPrompt?.() ?? true;
     const nextPrompt = pinPrompt ? (prompts?.item(prompts.length - 1) ?? null) : null;

@@ -22,12 +22,16 @@ function describePublishAudience(a: PublishAudienceDescriptor | undefined): stri
   return `Owned by you; owner-only (only you can reach it — use apps action share to widen).${note}`;
 }
 
+export function previousPublishFailure(edit: LiveEditSaved): string {
+  return edit.previousFailure
+    ? `\nThe previous automatic publish failed, so the app kept running the saved edits: ${edit.previousFailure}`
+    : "";
+}
+
 function describeLiveEdit(r: { name?: string; id: string; version: number; url: string }, edit: LiveEditSaved): string {
   const app = r.name ?? r.id;
   const minutes = LIVE_EDIT_PUBLISH_DELAY_MS / 60_000;
-  const failed = edit.previousFailure
-    ? `\nThe previous automatic publish failed, so the app kept running the saved edits: ${edit.previousFailure}`
-    : "";
+  const failed = previousPublishFailure(edit);
   if (!edit.changed) {
     const pending = edit.publishAt === undefined ? "" : "; the earlier saved edits still publish as a new version";
     return `No changes to save in ${app} (v${r.version}) → ${r.url}${pending}.${failed}`;
@@ -278,7 +282,7 @@ export function workspaceTools(kit: ToolKit) {
     name: "write",
     label: "write",
     description:
-      "Write a workspace file. To share it, upload it with POST /v1/files/uploads, then share the returned ID.",
+      "Write a workspace file. To share it, upload it with the helper from GET /v1/files/upload-client, then share the returned ID.",
     parameters: Type.Object({
       path: Type.String({ description: "Workspace-relative path." }),
       data: Type.String({ description: "File contents." }),
@@ -339,7 +343,7 @@ export function workspaceTools(kit: ToolKit) {
           description: "Unique handle (lowercase letters/digits/hyphens) → /d/<name>/.",
         }),
       ),
-      renameFrom: Type.Optional(Type.String({ description: "Existing deployment name to rename to `name`." })),
+      renameFrom: Type.Optional(Type.String({ description: "Existing app name to rename to `name`." })),
       env: Type.Optional(
         Type.Record(Type.String(), Type.String(), {
           description: "Env vars for the version; omit to keep the previous ones, {} clears.",

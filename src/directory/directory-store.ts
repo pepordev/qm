@@ -1,3 +1,4 @@
+import type { Tenant } from "../tenants/context.ts";
 import type { PrincipalType } from "../types.ts";
 
 export interface DirectoryMember {
@@ -14,6 +15,15 @@ export interface DirectoryChannel {
   name: string;
   isPrivate?: boolean;
   isExternal?: boolean;
+}
+
+export interface ScopeMembershipFacts {
+  member: boolean;
+  membership: boolean | undefined;
+}
+
+export interface ChannelMembershipFacts extends ScopeMembershipFacts {
+  isPrivate: boolean | undefined;
 }
 
 export interface ChannelMembership {
@@ -40,6 +50,7 @@ interface SignInTenant {
 
 export interface DirectoryMeta {
   workspaceUrl: string | null;
+  appIconUrl: string | null;
 }
 
 export type RecipientResolution =
@@ -59,13 +70,16 @@ export interface DirectoryStore {
     partial?: boolean,
   ): Promise<boolean>;
   list(): Promise<DirectoryMember[]>;
+  teammateName(tenant: Tenant, principalId: string): Promise<string | null>;
   listChannels(): Promise<DirectoryChannel[]>;
+  getMany(principalIds: readonly string[]): Promise<Map<string, DirectoryMember>>;
   get(principalId: string): Promise<DirectoryMember | null>;
   getBySlackId(slackId: string): Promise<DirectoryMember | null>;
   resolve(query: string): Promise<RecipientResolution>;
   resolveChannel(query: string): Promise<ChannelResolution>;
   channelMember(channelId: string, principalId: string): Promise<boolean>;
   channelMembership(channelId: string, principalId: string): Promise<boolean | undefined>;
+  channelMemberships(channelIds: readonly string[], principalId: string): Promise<Map<string, ChannelMembershipFacts>>;
   channelMemberIds(channelId: string): Promise<string[] | undefined>;
   channelPrivacy(channelId: string): Promise<boolean | undefined>;
   rosterCoversAudience(channelId: string): Promise<boolean | undefined>;
@@ -75,21 +89,21 @@ export interface DirectoryStore {
     groupIds?: string[],
     groupRosterIds?: string[],
   ): Promise<boolean>;
-  upsertGroup(groupId: string, principalIds: readonly string[]): Promise<void>;
-  resolveGroupByParticipants(participants: readonly string[]): Promise<GroupResolution>;
+  upsertGroup(groupId: string, principalIds: readonly string[], surface: string): Promise<void>;
+  resolveGroupByParticipants(participants: readonly string[], surface: string): Promise<GroupResolution>;
   groupMember(groupId: string, principalId: string): Promise<boolean>;
   groupMembership(groupId: string, principalId: string): Promise<boolean | undefined>;
+  groupMemberships(groupIds: readonly string[], principalId: string): Promise<Map<string, ScopeMembershipFacts>>;
   listGroupsFor(principalId: string): Promise<string[]>;
   conversationMembers(kind: "channel" | "group", id: string): Promise<DirectoryMember[] | undefined>;
   groupRosters(groupIds: readonly string[]): Promise<Map<string, DirectoryMember[]>>;
   listChannelsFor(principalId: string): Promise<DirectoryChannel[]>;
-  setWorkspaceUrl(url: string): Promise<void>;
+  setWorkspace(meta: DirectoryMeta): Promise<void>;
   meta(): Promise<DirectoryMeta>;
   tenantsForEmail?(email: string): Promise<SignInTenant[]>;
   tenantsForPrincipal?(principal: string): Promise<SignInTenant[]>;
-  setAppHandle?(handle: string): Promise<"ok" | "taken">;
-  tenantForAppHandle?(handle: string): Promise<string | undefined>;
-  trustedClientFor?(tenant: string): Promise<{ clientId: string; clientSecret: string } | undefined>;
+  setAppHandle?(handle: string): Promise<"ok" | "taken" | "app_taken">;
+  tenantForAppHost?(label: string): Promise<string | undefined>;
 }
 
 export const MAX_CANDIDATES = 10;

@@ -55,6 +55,7 @@ import { slackMark } from "./slack-mark";
 import { icon } from "./icons";
 import { assistantSidebar, assistantMessage } from "./assistant-sidebar";
 import { inboxChat } from "./inbox-chat";
+import { errChain, errMessage } from "../../chassis/src/errors";
 
 export type InboxSource = "gmail" | "slack" | "generic";
 
@@ -136,6 +137,7 @@ export interface InboxItem {
   slack?: { channelId: string; channelLabel?: string; ts: string; threadTs?: string; userId?: string };
   sentAt?: number;
   dismissedAt?: number;
+  dismissedReason?: string;
   repliedAt?: number;
   externalReplyText?: string;
   sourceContextPartial?: boolean;
@@ -456,6 +458,7 @@ export function toInboxItem(entry: LedgerItem): InboxItem {
       : {}),
     ...(resolved === "sent" && entry.actedAt !== undefined ? { sentAt: entry.actedAt } : {}),
     ...(resolved === "dismissed" && entry.actedAt !== undefined ? { dismissedAt: entry.actedAt } : {}),
+    ...(resolved === "dismissed" && entry.parkedReason ? { dismissedReason: entry.parkedReason } : {}),
     ...(resolved === "replied" && entry.actedAt !== undefined ? { repliedAt: entry.actedAt } : {}),
     ...(resolved === "replied" && entry.actionResult ? { externalReplyText: entry.actionResult } : {}),
     ...(payload.sourceContextPartial === true && entry.source === "slack" ? { sourceContextPartial: true } : {}),
@@ -567,7 +570,7 @@ export async function refreshInbox(
     inboxState.error = null;
     inboxState.fetchedAt = Date.now();
   } catch (e) {
-    inboxState.error = e instanceof Error ? e.message : String(e);
+    inboxState.error = errChain(e);
   } finally {
     inboxState.loading = false;
     drawAll();
@@ -598,7 +601,7 @@ async function loadDetail(itemId: string, loopId: string): Promise<void> {
     drawAll();
   } catch (error) {
     inboxState.items = inboxState.items.filter((item) => item.id !== itemId);
-    notify(error instanceof Error ? error.message : "Could not load item");
+    notify(errMessage(error, "Could not load item"));
   }
 }
 
@@ -614,7 +617,7 @@ async function selectInboxFilter(filter: InboxFilter): Promise<void> {
     else if (!saved.ok)
       notify("A newer inbox filter was already saved. Your selection wasn't saved. Please try again.");
   } catch (error) {
-    notify(error instanceof Error ? error.message : "Could not save inbox filter");
+    notify(errMessage(error, "Could not save inbox filter"));
   } finally {
     inboxState.filterBusy = false;
     drawAll();
@@ -634,7 +637,7 @@ async function toggleSelection(id: string): Promise<void> {
     if (fullViewId === id) fullViewId = "all";
     await refreshInbox();
   } catch (error) {
-    notify(error instanceof Error ? error.message : "Could not update Inbox");
+    notify(errMessage(error, "Could not update Inbox"));
   } finally {
     inboxState.selectionBusy = false;
     drawAll();
@@ -661,7 +664,7 @@ async function decideReview(
     await refreshInbox({ silent: true });
     return true;
   } catch (error) {
-    notify(error instanceof Error ? error.message : "Could not confirm action");
+    notify(errMessage(error, "Could not confirm action"));
     return false;
   } finally {
     acting.delete(item.id);
@@ -845,7 +848,7 @@ async function continueSentReply(item: InboxItem): Promise<void> {
     replaceItem(await postAction(item, "reply"));
     drawAll();
   } catch (error) {
-    notify(`Couldn't start a reply: ${error instanceof Error ? error.message : error}`);
+    notify(`Couldn't start a reply: ${errChain(error)}`);
   }
 }
 
@@ -935,11 +938,11 @@ function actionPath(item: InboxItem, leaf: "action" | "followup"): string {
 
 async function refetchItem(item: InboxItem): Promise<void> {
   try {
-    const { item: fresh } = await api<{ item: LedgerItem }>(
+    const { item: fresh, outputs } = await api<{ item: LedgerItem; outputs: ReviewOutput[] }>(
       `/api/loops/${encodeURIComponent(item.loopId)}/items/${encodeURIComponent(item.id)}`,
     );
     updateSentChat(fresh);
-    replaceItem({ ...toInboxItem(fresh), detailLoaded: true });
+    replaceItem({ ...toInboxItem(fresh), outputs, detailLoaded: true });
     drawAll();
   } catch {
     void refreshInbox({ silent: true });
@@ -947,12 +950,12 @@ async function refetchItem(item: InboxItem): Promise<void> {
 }
 
 async function postAction(item: InboxItem, kind: string, args?: Record<string, unknown>): Promise<InboxItem> {
-  const { item: next } = await api<{ item: LedgerItem }>(actionPath(item, "action"), {
+  const { item: next, outputs } = await api<{ item: LedgerItem; outputs: ReviewOutput[] }>(actionPath(item, "action"), {
     method: "POST",
     body: JSON.stringify({ kind, ...(args ? { args } : {}) }),
   });
   updateSentChat(next);
-  return { ...toInboxItem(next), detailLoaded: true };
+  return { ...toInboxItem(next), outputs, detailLoaded: true };
 }
 
 const persistQueue = new Map<string, Promise<void>>();
@@ -1000,7 +1003,7 @@ async function persistDraftNow(itemId: string): Promise<void> {
     drawAll();
   } catch (e) {
     if (isDraftConflict(e)) return explainDraftConflict(item, true);
-    notify(`Couldn't save the draft: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't save the draft: ${errChain(e)}`);
   }
 }
 
@@ -1013,7 +1016,7 @@ export async function setItemStatus(item: InboxItem, status: "open" | "dismissed
     if (status === "dismissed") showArchiveToast(item);
     return true;
   } catch (e) {
-    notify(`Couldn't update the item: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't update the item: ${errChain(e)}`);
     return false;
   } finally {
     acting.delete(item.id);
@@ -1044,21 +1047,24 @@ export async function askAgent(
       if (!sameDraft(effectiveDraft(current), draft)) {
         throw new Error("The draft changed. Review it before continuing.");
       }
-      const { item: next } = await api<{ item: LedgerItem }>(actionPath(item, "followup"), {
-        method: "POST",
-        body: JSON.stringify({
-          message: text,
-          ...options,
-          ...(current.draftAt !== undefined ? { expectedProposalAt: current.draftAt } : {}),
-        }),
-      });
+      const { item: next, outputs } = await api<{ item: LedgerItem; outputs: ReviewOutput[] }>(
+        actionPath(item, "followup"),
+        {
+          method: "POST",
+          body: JSON.stringify({
+            message: text,
+            ...options,
+            ...(current.draftAt !== undefined ? { expectedProposalAt: current.draftAt } : {}),
+          }),
+        },
+      );
       updateSentChat(next);
-      replaceItem({ ...toInboxItem(next), outputs: item.outputs, detailLoaded: true });
+      replaceItem({ ...toInboxItem(next), outputs, detailLoaded: true });
     });
     return true;
   } catch (e) {
     if (isDraftConflict(e)) await refetchItem(item);
-    notify(`The agent couldn't answer: ${e instanceof Error ? e.message : e}`);
+    notify(`The agent couldn't answer: ${errChain(e)}`);
     return false;
   } finally {
     chatting.delete(item.id);
@@ -1080,7 +1086,7 @@ async function setUpSync(loopId?: string): Promise<void> {
     notify("Sync is on. First pass runs within 15 minutes.");
     await refreshInbox({ silent: true });
   } catch (e) {
-    notify(`Couldn't set up sync: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't set up sync: ${errChain(e)}`);
   } finally {
     inboxState.syncBusy = false;
     drawAll();
@@ -1097,7 +1103,7 @@ async function syncNow(viewId: string): Promise<void> {
       await api(`/api/crons/${encodeURIComponent(cron.id)}/run`, { method: "POST", body: "{}" });
     notify("Sync kicked off. New items appear as the agent finishes drafting.");
   } catch (e) {
-    notify(`Couldn't start a sync: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't start a sync: ${errChain(e)}`);
   } finally {
     inboxState.syncBusy = false;
     drawAll();
@@ -1473,6 +1479,7 @@ export function handledNoteTpl(item: InboxItem): TemplateResult {
   const label = `${handledStateLabel(item)} ${item.dismissedAt ? relTime(item.dismissedAt) : ""}`;
   return html`<div class="inbox-handled-note">
     ${icon(X, 13)}<span>${label}</span>
+    ${item.dismissedReason ? html`<span class="inbox-dismissed-reason">${item.dismissedReason}</span>` : nothing}
     ${reopenButtonTpl(item)}
   </div>`;
 }
@@ -1504,7 +1511,7 @@ async function overrideTriage(item: InboxItem, kind: "prioritize" | "ungroup", a
     upsertItem(await postAction(item, kind, args));
     void refreshInbox({ silent: true });
   } catch (e) {
-    notify(`Couldn't update the item: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't update the item: ${errChain(e)}`);
   } finally {
     acting.delete(item.id);
     drawAll();
@@ -1579,7 +1586,7 @@ async function archiveGroup(head: InboxItem): Promise<void> {
     showArchiveToast(head);
     await refreshInbox({ silent: true });
   } catch (e) {
-    notify(`Couldn't archive the group: ${e instanceof Error ? e.message : e}`);
+    notify(`Couldn't archive the group: ${errChain(e)}`);
   } finally {
     acting.delete(head.id);
     drawAll();
@@ -1801,7 +1808,9 @@ function surfaceTpl(surface: InboxSurface): TemplateResult {
   const resolvedItems = allOpen.filter((item) => item.verdict?.state === "resolved");
   const openItems = allOpen.filter((item) => item.verdict?.state !== "resolved");
   const showFilter = surface.viewId !== "sent";
-  let emptyMessage = "No messages in this view yet. Sync to check for new messages.";
+  let emptyMessage = syncLoops(surface.viewId).some((loop) => loop.syncCron)
+    ? "No messages in this view yet. Sync to check for new messages."
+    : "Nothing here needs your attention.";
   if (showFilter && inboxState.filter === "triaged")
     emptyMessage = "Nothing is waiting on you. Choose People or Everything to see more conversations.";
   if (surface.viewId === "sent") emptyMessage = "No sent messages yet. Sent Email and Slack replies will appear here.";

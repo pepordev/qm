@@ -1,3 +1,4 @@
+import type { Tenant } from "../tenants/context.ts";
 import { hashId } from "../util/crypto.ts";
 import type { ScopeId } from "../types.ts";
 import type { SandboxHandle } from "../sandbox/sandbox.ts";
@@ -18,10 +19,11 @@ import { loadActiveBundles } from "../core/orchestrator/turn-helpers.ts";
 import type { OrchestratorDeps } from "../core/orchestrator/types.ts";
 
 export interface TurnSkillsContext {
+  tenant: Tenant;
   deps: Pick<OrchestratorDeps, "sandbox" | "skills" | "skillBundles" | "errors">;
   scopeId: ScopeId;
   sessionId: string;
-  turnSessionDir: string;
+  turnSessionKey: string;
   visibleSkillsForTurn: (sources?: readonly string[]) => Promise<SkillResolution[]>;
   accessResource: (id: string) => Promise<SandboxAccessPlan>;
   provisionResource: (access: SandboxAccessPlan) => Promise<SandboxHandle>;
@@ -30,17 +32,18 @@ export interface TurnSkillsContext {
 
 export function createTurnSkills(ctx: TurnSkillsContext) {
   const {
+    tenant,
     deps,
     scopeId,
     sessionId,
-    turnSessionDir,
+    turnSessionKey,
     visibleSkillsForTurn,
     accessResource,
     provisionResource,
     provision,
   } = ctx;
   const skillsRoot = (r: SkillResolution) =>
-    `${SKILLS_ROOT}/${turnSessionDir.split("/").at(-1)}/${hashId([r.skill!.id, String(r.skill!.version)], 16)}`;
+    `${SKILLS_ROOT}/${turnSessionKey}/${hashId([r.skill!.id, String(r.skill!.version)], 16)}`;
   const laidTrees = new Set<string>();
   const materializeSkillTree = async (handle: SandboxHandle, r: SkillResolution): Promise<void> => {
     const treeKey = `${handle.resourceId ?? handle.id}:${skillDir(skillsRoot(r), r)}`;
@@ -51,6 +54,7 @@ export function createTurnSkills(ctx: TurnSkillsContext) {
       laidTrees.add(treeKey);
     } catch (err) {
       deps.errors?.record(
+        tenant,
         {
           category: "skills",
           code: "tree_materialize_failed",

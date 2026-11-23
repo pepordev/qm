@@ -17,20 +17,21 @@ import {
   Trash2,
   X,
 } from "lucide";
-import { api, ApiError, type CoreSession, type ProjectIcon } from "./core-bridge";
+import { api, ApiError, isSharedScopeId, type CoreSession, type ProjectIcon } from "./core-bridge";
 import { errMessage } from "../../chassis/src/errors";
 import { icon } from "./icons";
 import { listBackLink, listPageTpl } from "./list-page";
 import { appState } from "./shell-state";
-import { ensureContexts, personalScopeId } from "./contexts";
-import { openSession, renderList, replacePendingSession, sessionsState, startNewChat } from "./sessions";
+import { ensureContexts, personalScopeId, scopeGlyph, scopeTitle } from "./contexts";
+import { openSession, renderList, replacePendingSession, startNewChat } from "./sessions";
 import { newChatDraftKey, saveDraft } from "./drafts";
 import { deepLinkPath, UI_BASE } from "./deep-link";
 import { switchView } from "./shell";
 import { openProjectIconPicker, projectIconTpl } from "./project-icon";
+import { contextModelSection, loadContextModel, resetContextModel } from "./context-model";
+import { rememberThreadPick } from "./composer";
 import { peopleResults, type DirectoryMatch } from "./people-results";
 import { avatarTpl, menuSelect } from "./ui";
-import { canvasToast } from "./split";
 import { tip } from "./tooltip";
 import { openSkillById, startSkillCreateIn } from "./skills";
 import { cronTitle, openCronById, type CronView } from "./crons";
@@ -200,6 +201,7 @@ function drawPersonasPage(): void {
   viewSeq++;
   syncPersonaUrl(null);
   resetPicker();
+  resetContextModel();
   if (!pageHost || pageHost.parentElement !== appState.mainEl) {
     pageHost = document.createElement("div");
     pageHost.className = "pane personas-page";
@@ -250,7 +252,7 @@ function personaActions(persona: PersonaView, opts: { edit: boolean }): Template
   return html`
     ${rowAction("Chat", MessageSquare, () => void chatWithPersona(persona))}
     ${rowAction("Fork", GitFork, () => forkPersona(persona))}
-    ${opts.edit && canEditPersona(persona.role) ? rowAction("Edit", Pencil, () => void openPersona(persona.id)) : nothing}
+    ${opts.edit && canEditPersona(persona.role) ? rowAction("Edit", Pencil, () => void openPersona(persona.id, "", { push: true })) : nothing}
     ${canSharePersona(persona.role) ? rowAction("Share", Share2, () => void openGranteePicker(persona.id, "people")) : nothing}
   `;
 }
@@ -262,7 +264,7 @@ function personaRow(persona: PersonaView): TemplateResult {
         class="persona-row-main"
         type="button"
         aria-label=${`Open ${persona.name}`}
-        @click=${() => void openPersona(persona.id)}
+        @click=${() => void openPersona(persona.id, "", { push: true })}
       >
         <span class="persona-icon">${personaIconTpl(persona.icon, 18)}</span>
         <span class="persona-row-text">
@@ -270,7 +272,7 @@ function personaRow(persona: PersonaView): TemplateResult {
           ${persona.description ? html`<span class="persona-row-description" dir="auto">${persona.description}</span>` : nothing}
         </span>
       </button>
-      <div class="deploy-row-actions persona-row-actions" aria-label=${`${persona.name} actions`}>
+      <div class="app-row-actions persona-row-actions" aria-label=${`${persona.name} actions`}>
         ${personaActions(persona, { edit: true })}
       </div>
     </div>
@@ -298,10 +300,11 @@ async function startPersonaChat(personaId: string): Promise<CoreSession> {
     method: "POST",
     body: JSON.stringify({ scopeId }),
   });
-  await api(`/api/sessions/${encodeURIComponent(session.id)}/persona`, {
-    method: "PUT",
-    body: JSON.stringify({ personaId }),
-  });
+  const { persona } = await api<{ persona: { sessionModelId?: string } | null }>(
+    `/api/sessions/${encodeURIComponent(session.id)}/persona`,
+    { method: "PUT", body: JSON.stringify({ personaId }) },
+  );
+  if (persona?.sessionModelId) rememberThreadPick(session.threadRef, persona.sessionModelId);
   return { ...session, personaId };
 }
 
@@ -347,22 +350,24 @@ export function routePersonasHistory(personaId: string | null): void {
   else drawPersonasPage();
 }
 
-function syncPersonaUrl(personaId: string | null): void {
+function syncPersonaUrl(personaId: string | null, push = false): void {
   if (appState.currentView !== "personas") return;
   const next = deepLinkPath(UI_BASE, "personas", null, null, personaId);
-  if (`${location.pathname}${location.search}` !== next) history.replaceState(null, "", next);
+  if (`${location.pathname}${location.search}` === next) return;
+  if (push) history.pushState(null, "", next);
+  else history.replaceState(null, "", next);
 }
 
 async function fetchPersona(id: string): Promise<PersonaDetail> {
   return (await api<{ persona: PersonaDetail }>(`/api/personas/${encodeURIComponent(id)}`)).persona;
 }
 
-async function openPersona(id: string, flash = ""): Promise<void> {
+async function openPersona(id: string, flash = "", opts: { push?: boolean } = {}): Promise<void> {
   const seq = ++viewSeq;
   try {
     const persona = await fetchPersona(id);
     if (seq !== viewSeq || appState.currentView !== "personas") return;
-    showPersonaDetail(persona, flash);
+    showPersonaDetail(persona, flash, opts.push);
   } catch (e) {
     if (seq !== viewSeq) return;
     notice = errMessage(e, "Couldn't open that persona.");
@@ -378,7 +383,6 @@ function granteeLabel(scopeId: string): string {
   if (kind === "personal") return ref === appState.me?.user ? "You" : ref;
   if (kind === "org") return `Everyone at ${orgName()}`;
   if (kind === "team") return `Team ${ref}`;
-  if (kind === "channel") return `#${ref}`;
   return scopeId;
 }
 
@@ -386,6 +390,7 @@ const isMe = (grant: Pick<PersonaGrant, "scopeId">): boolean => grant.scopeId ==
 
 function grantLabel(grant: PersonaGrant): string {
   if (isMe(grant)) return "You";
+  if (isSharedScopeId(grant.scopeId)) return scopeTitle(grant.scopeId, grant.label ?? null);
   return grant.label ?? granteeLabel(grant.scopeId);
 }
 
@@ -549,14 +554,16 @@ function credentialsSection(persona: PersonaDetail, reload: (flash: string) => v
 
 function channelsSection(persona: PersonaDetail): TemplateResult {
   const owner = canSharePersona(persona.role);
-  const channels = persona.access.filter((grant) => grant.scopeId.startsWith("channel:"));
+  const channels = persona.access.filter((grant) => isSharedScopeId(grant.scopeId));
   const flagNotes = new Set(channels.filter((grant) => !grant.personasEnabled).map(flagOffNote));
   const flagNote = [...flagNotes].map((note) => html`<p class="permission-note">${note}</p>`);
   const list = channels.length
     ? html`<div class="persona-skill-list">
         ${channels.map((grant) =>
           removableRow(
-            html`<span class="persona-channel-glyph">${icon(Hash, 14)}</span>`,
+            html`<span class="persona-channel-glyph"
+              >${icon(scopeGlyph(grant.scopeId, grant.label ?? null), 14)}</span
+            >`,
             grantLabel(grant),
             grant.pinned ? `Pinned: QM answers as ${persona.name} here` : "",
             owner ? `Remove ${grantLabel(grant)}` : null,
@@ -575,18 +582,18 @@ function channelsSection(persona: PersonaDetail): TemplateResult {
           ),
         )}
       </div>`
-    : emptyTpl("No channels.");
+    : emptyTpl("No channels or groups.");
   return sectionTpl(
-    "Slack channels",
+    "Channels and groups",
     owner ? rowAction("Add channel", Plus, () => void openGranteePicker(persona.id, "channels")) : nothing,
     html`${list}${flagNote}${granteePickerTpl(persona, "channels")}`,
-    `People in these channels can ask QM to use ${persona.name} in a thread there; they can't edit ${persona.name}. Pin it in a channel to make every conversation there ${persona.name}, posting under its name and icon.`,
+    `People in these channels and groups can ask QM to use ${persona.name} in a thread there; they can't edit ${persona.name}. Pin it in one to make every conversation there ${persona.name}; in Slack it posts under its name and icon. Pinned channels and groups share one memory: what QM remembers in one, it recalls wherever ${persona.name} is used.`,
   );
 }
 
 function accessSection(persona: PersonaDetail): TemplateResult {
   const owner = canSharePersona(persona.role);
-  const people = persona.access.filter((grant) => !grant.scopeId.startsWith("channel:"));
+  const people = persona.access.filter((grant) => !isSharedScopeId(grant.scopeId));
   const owners = persona.access.filter((grant) => grant.role === "owner");
   return sectionTpl(
     "Who has access",
@@ -683,7 +690,7 @@ async function changeRole(persona: PersonaDetail, grant: PersonaGrant, value: st
 }
 
 async function togglePin(persona: PersonaDetail, grant: PersonaGrant): Promise<void> {
-  const label = `#${grantLabel(grant).replace(/^#/, "")}`;
+  const label = grantLabel(grant);
   const pinned = !grant.pinned;
   const saved = await saveAccess(persona, (access) =>
     access.map((g) => (g.scopeId === grant.scopeId ? { ...g, pinned } : g)),
@@ -845,7 +852,7 @@ async function openGranteePicker(personaId: string, kind: PickerKind): Promise<v
   picker = { personaId, kind, query: "", people: [], channels: [], searching: false, searched: false, error: "" };
   const shown = appState.mainEl?.firstElementChild;
   if (shown instanceof HTMLElement && shown.dataset.persona === personaId) redrawDetail();
-  else await openPersona(personaId);
+  else await openPersona(personaId, "", { push: true });
   focusPicker();
 }
 
@@ -1054,6 +1061,7 @@ function personaFormTpl(persona: PersonaDetail | null, state: FormState, redraw:
 function showNewPersonaForm(): void {
   const host = paneHost();
   if (!host) return;
+  resetContextModel();
   const state: FormState = { icon: null, iconChanged: false, error: "", saving: false };
   const draw = () =>
     render(
@@ -1068,10 +1076,10 @@ function showNewPersonaForm(): void {
   host.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
 }
 
-function showPersonaDetail(persona: PersonaDetail, flash: string): void {
+function showPersonaDetail(persona: PersonaDetail, flash: string, push = false): void {
   const host = paneHost(persona.id);
   if (!host) return;
-  syncPersonaUrl(persona.id);
+  syncPersonaUrl(persona.id, push);
   actionError = "";
   const state: FormState = { icon: persona.icon ?? null, iconChanged: false, error: "", saving: false };
   const editable = canEditPersona(persona.role);
@@ -1107,12 +1115,15 @@ function showPersonaDetail(persona: PersonaDetail, flash: string): void {
                 </div>
               `
         }
+        ${editable ? contextModelSection(`persona:${persona.id}`) : nothing}
         ${personaFactsTpl(persona, (message) => void openPersona(persona.id, message), draw)}
       </div>`,
       host,
     );
   redrawDetail = draw;
   draw();
+  if (editable) void loadContextModel(`persona:${persona.id}`, draw);
+  else resetContextModel();
 }
 
 async function deletePersona(persona: PersonaView): Promise<void> {
@@ -1135,11 +1146,9 @@ export function personaName(personaId: string): string {
 
 export function sessionPersonaChip(
   session: Pick<CoreSession, "id" | "personaId"> | null | undefined,
-  redraw: () => void,
 ): TemplateResult | typeof nothing {
   const personaId = session?.personaId;
   if (!session?.id || !personaId) return nothing;
-  const sessionId = session.id;
   const persona = personasState.list.find((p) => p.id === personaId);
   const name = personaName(personaId);
   return html`<span class="session-fork-badge session-persona-badge">
@@ -1156,34 +1165,5 @@ export function sessionPersonaChip(
     >
       ${personaIconTpl(persona?.icon, 13)}<span dir="auto">${name}</span>
     </button>
-    <button
-      class="session-persona-clear"
-      type="button"
-      aria-label=${`Stop using ${name}`}
-      @pointerdown=${(e: Event) => e.stopPropagation()}
-      @click=${(e: Event) => {
-        e.stopPropagation();
-        void clearSessionPersona(sessionId, redraw);
-      }}
-    >
-      ${icon(X, 11)}
-    </button>
   </span>`;
-}
-
-async function clearSessionPersona(sessionId: string, redraw: () => void): Promise<void> {
-  try {
-    await api(`/api/sessions/${encodeURIComponent(sessionId)}/persona`, {
-      method: "PUT",
-      body: JSON.stringify({ personaId: null }),
-    });
-    sessionsState.list = sessionsState.list.map((s) => {
-      if (s.id !== sessionId) return s;
-      const { personaId: _cleared, ...rest } = s;
-      return rest;
-    });
-    redraw();
-  } catch (e) {
-    canvasToast(errMessage(e, "Couldn't stop using this persona."));
-  }
 }

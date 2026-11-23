@@ -1,13 +1,8 @@
-// Admin CRUD for registered MCP servers.
-//
-// Registration is deliberately admin-only: a registered server is an outbound
-// HTTP destination every scope's agents can call, so it is governed like a
-// model-provider credential, not like a personal connector.
-
 import {
   isValidMcpServerId,
   type McpApprovalPolicy,
   type McpServer,
+  type McpServerApp,
   type McpServerAuthMode,
 } from "../../../mcp/mcp-server-store.ts";
 import { isAccountType, PROVIDERS } from "../../../connectors/oauth.ts";
@@ -16,10 +11,24 @@ import { mcpOAuthRedirectUri, setupOAuthUserServer, type OAuthUserSetup } from "
 import { errMessage } from "../../../util/errors.ts";
 import { sendJson } from "../../http.ts";
 import type { ApiCtx } from "../route.ts";
-import { audit, authorizeAdmin, orgScope } from "../shared.ts";
+import { audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
+import { isToolkitId } from "../../../mcp/connector-apps.ts";
 
 const AUTH_MODES: McpServerAuthMode[] = ["none", "bearer", "client-credentials", "oauth-user"];
 const APPROVAL_POLICIES: McpApprovalPolicy[] = ["annotations", "all", "none"];
+
+function parseApps(value: unknown): McpServerApp[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const apps = value.map((app): McpServerApp | null => {
+    if (!isObj(app)) return null;
+    const connectUrl = httpsUrl(app.connectUrl);
+    const name = typeof app.name === "string" ? app.name.trim() : "";
+    if (!isToolkitId(app.toolkit) || !name || !connectUrl) return null;
+    return { toolkit: app.toolkit, name, connectUrl };
+  });
+  return apps.every((app) => app !== null) ? apps : null;
+}
 
 async function actor(ctx: ApiCtx) {
   const scope = orgScope(ctx.deps);
@@ -38,7 +47,7 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
   const authorized = await actor(ctx);
   if (!authorized) return;
   if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
-  audit(ctx.deps, {
+  audit(ctx, {
     principalId: authorized.id,
     action: "mcp-servers.read",
     resource: "mcp-servers",
@@ -70,7 +79,12 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       message: "id must be 2-40 chars: lowercase letters, digits, hyphens, starting with a letter",
     });
   }
-  const b = ctx.body as Partial<McpServer> & { validate?: boolean };
+  const body = ctx.body as Partial<McpServer> & { validate?: boolean };
+  const existing = await ctx.deps.mcpServers.get(id);
+  const b: typeof body = {
+    ...existing,
+    ...Object.fromEntries(Object.entries(body).filter(([, v]) => v != null && v !== "")),
+  };
   const url = typeof b.url === "string" ? b.url.trim() : "";
   let parsed: URL;
   try {
@@ -87,7 +101,6 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       message: "url must not carry credentials, query, or fragment",
     });
   }
-  const existing = await ctx.deps.mcpServers.get(id);
   let discovered: DiscoveredOAuth | undefined;
   const discover = async () => (discovered ??= await discoverOAuth(parsed));
   const probe = !b.auth && !existing && b.validate !== false && parsed.protocol === "https:";
@@ -95,7 +108,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   if (!AUTH_MODES.includes(auth)) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: `auth must be one of ${AUTH_MODES.join(", ")}` });
   }
-  const approval = b.approval ?? existing?.approval ?? "annotations";
+  const approval = b.approval ?? "annotations";
   if (!APPROVAL_POLICIES.includes(approval)) {
     return sendJson(ctx.res, 400, {
       error: "bad_request",
@@ -103,8 +116,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     });
   }
   const oauthUser = auth === "oauth-user";
-  const catalog = (b.catalog ?? existing?.catalog) === true;
-  const attestActor = (b.attestActor ?? existing?.attestActor) === true;
+  const catalog = b.catalog === true;
+  const attestActor = b.attestActor === true;
   if ((catalog || attestActor) && oauthUser) {
     return sendJson(ctx.res, 400, {
       error: "bad_request",
@@ -114,8 +127,11 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   if (oauthUser && PROVIDERS[id]) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: `id ${id} is reserved by a built-in connector` });
   }
-  const inherited = existing?.auth === "oauth-user" && !oauthUser ? undefined : existing;
-  const credentialScope = oauthUser ? "per-user" : (b.credentialScope ?? inherited?.credentialScope ?? "shared");
+  const given = Object.fromEntries(Object.entries(body).filter(([, v]) => v != null && v !== "")) as typeof body & {
+    oauthIssuer?: unknown;
+  };
+  const inherited = existing?.auth === "oauth-user" && !oauthUser ? given : b;
+  const credentialScope = oauthUser ? "per-user" : (inherited.credentialScope ?? "shared");
   if (credentialScope !== "shared" && credentialScope !== "per-user") {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "credentialScope must be shared or per-user" });
   }
@@ -129,14 +145,21 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
         "attestActor requires catalog, shared credentials, and bearer or client-credentials auth, so only QM can assert the person",
     });
   }
-  const attestAudience = b.attestAudience ?? (attestActor ? existing?.attestAudience : undefined) ?? "personal";
+  const attestAudience = body.attestAudience ?? (attestActor ? existing?.attestAudience : undefined) ?? "personal";
   if (attestAudience !== "personal" && attestAudience !== "any") {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "attestAudience must be personal or any" });
   }
   if (attestAudience === "any" && !attestActor) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "attestAudience any requires attestActor" });
   }
-  const credentialHost = b.credentialHost ?? inherited?.credentialHost ?? (oauthUser ? parsed.hostname : undefined);
+  const apps = parseApps(b.apps);
+  if (!apps) {
+    return sendJson(ctx.res, 400, {
+      error: "bad_request",
+      message: "apps must be a list of { toolkit, name, connectUrl (HTTPS) }",
+    });
+  }
+  const credentialHost = inherited.credentialHost ?? (oauthUser ? parsed.hostname : undefined);
   if (
     oauthUser &&
     typeof credentialHost === "string" &&
@@ -154,7 +177,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       return sendJson(ctx.res, 400, { error: "bad_request", message: `${field} must be an HTTPS URL` });
     }
   }
-  const credentialAccountType = b.credentialAccountType ?? existing?.credentialAccountType ?? "default";
+  const credentialAccountType = b.credentialAccountType ?? "default";
   if (!isAccountType(credentialAccountType)) {
     return sendJson(ctx.res, 400, {
       error: "bad_request",
@@ -176,18 +199,19 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   }
   let oauth: OAuthUserSetup | undefined;
   if (oauthUser) {
-    const oauthIssuer = httpsUrl((b as { oauthIssuer?: unknown }).oauthIssuer);
+    const oauthIssuer = httpsUrl(given.oauthIssuer);
     const issuerChanged = !!oauthIssuer && oauthIssuer !== existing?.oauthIssuer;
     const reuse = existing?.auth === "oauth-user" && existing.url === url && !issuerChanged ? existing : undefined;
-    const suppliedClientId = typeof b.clientId === "string" && b.clientId.trim() ? b.clientId.trim() : undefined;
+    const suppliedClientId =
+      typeof given.clientId === "string" && given.clientId.trim() ? given.clientId.trim() : undefined;
     const clientId =
       suppliedClientId && !(issuerChanged && suppliedClientId === existing?.clientId)
         ? suppliedClientId
         : reuse?.clientId;
-    const authorizeUrl = httpsUrl(b.oauthAuthorizeUrl) ?? reuse?.oauthAuthorizeUrl;
-    const tokenUrl = httpsUrl(b.oauthTokenUrl) ?? reuse?.oauthTokenUrl;
+    const authorizeUrl = httpsUrl(given.oauthAuthorizeUrl) ?? reuse?.oauthAuthorizeUrl;
+    const tokenUrl = httpsUrl(given.oauthTokenUrl) ?? reuse?.oauthTokenUrl;
     const issuer = oauthIssuer ?? reuse?.oauthIssuer;
-    const scopes = parseScopes(b.oauthScopes) ?? reuse?.oauthScopes;
+    const scopes = parseScopes(given.oauthScopes) ?? reuse?.oauthScopes;
     if (clientId && !oauthIssuer) {
       let oauthAuthorizeUrl = authorizeUrl;
       let oauthTokenUrl = tokenUrl;
@@ -244,21 +268,22 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     auth,
     credentialScope,
     ...(credentialScope === "per-user" ? { credentialHost, credentialAccountType } : {}),
-    ...(auth === "bearer"
-      ? { bearerToken: typeof b.bearerToken === "string" && b.bearerToken ? b.bearerToken : existing?.bearerToken }
-      : {}),
+    ...(auth === "bearer" ? { bearerToken: b.bearerToken } : {}),
     ...oauth,
     ...(auth === "client-credentials"
       ? {
-          clientId: typeof b.clientId === "string" && b.clientId ? b.clientId : existing?.clientId,
-          clientSecret: typeof b.clientSecret === "string" && b.clientSecret ? b.clientSecret : existing?.clientSecret,
+          clientId: b.clientId,
+          clientSecret: b.clientSecret,
         }
       : {}),
+    ...(existing?.tools ? { tools: existing.tools } : {}),
+    ...(existing?.about ? { about: existing.about } : {}),
     ...(approval === "annotations" ? {} : { approval }),
     ...(catalog ? { catalog } : {}),
     ...(attestActor ? { attestActor } : {}),
     ...(attestAudience === "any" ? { attestAudience } : {}),
-    readOnly: (b.readOnly ?? existing?.readOnly) === true,
+    ...(apps.length ? { apps } : {}),
+    readOnly: b.readOnly === true,
     enabled: b.enabled !== false,
     updatedAt: Date.now(),
     updatedBy: authorized.id,
@@ -286,7 +311,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     }
   }
   await ctx.deps.mcpServers.put(server);
-  audit(ctx.deps, {
+  audit(ctx, {
     principalId: authorized.id,
     action: "mcp-servers.update",
     resource: id,
@@ -302,7 +327,7 @@ export async function deleteMcpServer(ctx: ApiCtx): Promise<void> {
   const id = ctx.params.id ?? "";
   if (!(await ctx.deps.mcpServers.get(id))) return sendJson(ctx.res, 404, { error: "not_found" });
   await ctx.deps.mcpServers.delete(id);
-  audit(ctx.deps, {
+  audit(ctx, {
     principalId: authorized.id,
     action: "mcp-servers.delete",
     resource: id,

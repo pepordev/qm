@@ -41,13 +41,8 @@ import type { ConversationTurn, StopScope } from "../types.ts";
 import type { Item } from "../sessions/items.ts";
 import type { LlmCallUsage } from "../sessions/session-store.ts";
 import { NonRetryableTurnError, ProviderTurnError } from "../core/turn-error.ts";
-import {
-  DESCRIPTIVE_TITLE_MODEL_ID,
-  DESCRIPTIVE_TITLE_PROMPT,
-  TITLE_GENERATION_PROMPT,
-  sanitizeTitle,
-  titleUserPrompt,
-} from "./session-title-prompt.ts";
+import { TITLE_GENERATION_PROMPT, TITLE_MODEL_ID, sanitizeTitle, titleUserPrompt } from "./session-title-prompt.ts";
+import { NEXT_PROMPT_MODEL_ID, NEXT_PROMPT_PROMPT } from "./next-prompt-prompt.ts";
 import { providerTurnError } from "../model/provider-error.ts";
 import { asError, reportFailure, swallow, swallowAs } from "../util/errors.ts";
 import { startPhase } from "../../plugins/chassis/src/error-reporting.ts";
@@ -143,7 +138,6 @@ import { createFloorCapPolicy, createGrindMeter, enforceGoal, type GovernorVerdi
 
 export interface AgentOptions {
   routes?: ModelRoutes;
-  detectModelId?: string;
   titleModelId?: string;
   judgeModelId?: string;
   tempDirPrefix?: string;
@@ -161,7 +155,6 @@ export interface AgentOptions {
 
 export function agentConfigOptions(config: Config): AgentOptions {
   return {
-    ...(config.detectModelId ? { detectModelId: config.detectModelId } : {}),
     ...(config.titleModelId ? { titleModelId: config.titleModelId } : {}),
     ...(config.judgeModelId ? { judgeModelId: config.judgeModelId } : {}),
     captureRequests: config.captureLlmRequests,
@@ -381,6 +374,7 @@ export function createAgent(opts?: AgentOptions): Agent {
       ...(turn.surfacePrompt ? { surfacePrompt: turn.surfacePrompt } : {}),
       ...(turn.clientTools?.length ? { clientTools: turn.clientTools } : {}),
       ...(turn.readOnly ? { readOnly: true } : {}),
+      ...(turn.botActor ? { botActor: true } : {}),
       ...(turn.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
       ...(opts?.execTimeoutMs !== undefined ? { execTimeoutMs: opts.execTimeoutMs } : {}),
       ...(opts?.execTimeoutCeilingMs !== undefined ? { execTimeoutCeilingMs: opts.execTimeoutCeilingMs } : {}),
@@ -493,8 +487,25 @@ export function createAgent(opts?: AgentOptions): Agent {
       const ref = turnToolRef(dispatched);
       let activeSteps: StepRecorder | undefined;
       const tools = recordingTools(createTurnTools(ref, dispatched), () => activeSteps);
-      const approvedTurn = await replayApprovedCalls(dispatched, ref, tools);
-      const resumed = await resumeInterruptedToolCall(approvedTurn, ref, tools as unknown as BridgedTool[]);
+      const opening = new AbortController();
+      const stopOpening =
+        signals && dispatched.runId && (dispatched.resumeToolCall || dispatched.approvedToolCalls?.length)
+          ? startSignalPoll(
+              signals,
+              dispatched.runId,
+              { onSteer: async () => false, onAbort: async () => opening.abort() },
+              { onError: (e) => swallow("pi: opening signal poll", e) },
+            )
+          : null;
+      const openingCancel = AbortSignal.any([opening.signal, ...(dispatched.cancel ? [dispatched.cancel] : [])]);
+      let approvedTurn: AgentTurnInput;
+      let resumed: Awaited<ReturnType<typeof resumeInterruptedToolCall>>;
+      try {
+        approvedTurn = await replayApprovedCalls(dispatched, ref, tools, openingCancel);
+        resumed = await resumeInterruptedToolCall(approvedTurn, ref, tools as unknown as BridgedTool[], openingCancel);
+      } finally {
+        await stopOpening?.();
+      }
       const turn = resumed ? { ...approvedTurn, history: resumed.history } : approvedTurn;
       const { entry } = await createTurnSession(
         withRequestHeaders(route.model, route.billing !== "model_gateway", wantFast),
@@ -674,6 +685,7 @@ export function createAgent(opts?: AgentOptions): Agent {
                       attachments: prepared?.attachments,
                       images: prepared?.images,
                       author: prepared?.author,
+                      speakerId: prepared?.speakerId,
                       authorName: prepared?.authorName,
                       withheld: prepared?.withheld,
                       acknowledge,
@@ -859,7 +871,7 @@ export function createAgent(opts?: AgentOptions): Agent {
             userAborted,
             cancelled: !!turn.cancel?.aborted,
             surfaceTools: !!turn.surfaceTools,
-            pollFire: !!turn.pollFire,
+            replyOptional: !!turn.replyOptional,
             ref: entry.ref,
             session: entry.agentSession,
             turnWallClockMs,
@@ -1026,7 +1038,7 @@ export function createAgent(opts?: AgentOptions): Agent {
     },
 
     async shouldRespond(detect: DetectInput): Promise<DetectResult> {
-      const route = await utilityRoute(opts?.detectModelId);
+      const route = servable(await sessionRoute(detect));
       if (!route) return { respond: true };
       const detectSystemPrompt = buildDetectionPrompt(detect.reactionGuidance);
       const prompt = renderDetectPrompt(detect);
@@ -1080,8 +1092,8 @@ export function createAgent(opts?: AgentOptions): Agent {
       }
     },
 
-    contextTokenBudget(model?: string): number | undefined {
-      return contextTokenBudgetForModel(model && resolveModel(model) ? model : baseModelId());
+    contextTokenBudget(model?: string, cap?: number): number | undefined {
+      return contextTokenBudgetForModel(model && resolveModel(model) ? model : baseModelId(), cap);
     },
 
     async oneShot(systemPrompt: string, prompt: string, purpose?: ModelRequestPurpose): Promise<string | undefined> {
@@ -1112,7 +1124,7 @@ export function createAgent(opts?: AgentOptions): Agent {
     async screenSecurity({ payload, signal, recordModelCall, recordLlmRequest }) {
       const systemPrompt = SECURITY_SCREEN_SYSTEM_PROMPT;
       try {
-        const route = await utilityRoute(opts?.detectModelId);
+        const route = await utilityRoute();
         if (!route) return undefined;
         recordModelCall({
           model: route.modelId,
@@ -1157,20 +1169,32 @@ export function createAgent(opts?: AgentOptions): Agent {
       return typeof emoji === "string" && candidates.includes(emoji) ? emoji : undefined;
     },
 
-    async generateTitle(transcript: string, titleOpts?: { descriptive?: boolean }): Promise<string | undefined> {
+    async generateTitle(transcript: string): Promise<string | undefined> {
       if (!transcript.trim()) return undefined;
-      const descriptive = titleOpts?.descriptive === true;
-      const route = await utilityRoute(descriptive ? DESCRIPTIVE_TITLE_MODEL_ID : opts?.titleModelId);
+      const route = (await utilityRoute(opts?.titleModelId ?? TITLE_MODEL_ID)) ?? (await utilityRoute());
       if (!route) return undefined;
       const out = await oneShot(
         "pi-title",
         route.model,
         route.keys,
-        descriptive ? DESCRIPTIVE_TITLE_PROMPT : TITLE_GENERATION_PROMPT,
-        titleUserPrompt(transcript, descriptive),
+        TITLE_GENERATION_PROMPT,
+        titleUserPrompt(transcript),
         { modelGateway: route.gateway, purpose: "title" },
       );
-      return sanitizeTitle(out, descriptive);
+      return sanitizeTitle(out);
+    },
+
+    async suggestNextPrompt(transcript: string): Promise<string | undefined> {
+      const route = await utilityRoute(NEXT_PROMPT_MODEL_ID);
+      if (!route) return undefined;
+      const runtime = await buildModelRuntime(route.keys, route.gateway, "next_prompt");
+      const reply = await runtime.completeSimple(
+        route.model,
+        { systemPrompt: NEXT_PROMPT_PROMPT, messages: [{ role: "user", content: transcript, timestamp: Date.now() }] },
+        { reasoning: "minimal" },
+      );
+      if (reply.stopReason === "error") throw providerTurnError(reply);
+      return reply.content.find((block) => block.type === "text")?.text.trim() || undefined;
     },
 
     async summarizeApproval(command: string, reason: string, purpose?: string): Promise<string | undefined> {

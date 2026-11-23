@@ -13,7 +13,7 @@ import { hashId } from "../util/crypto.ts";
 import { errMessage, swallow } from "../util/errors.ts";
 import { isObj } from "./sources/adapter.ts";
 import { claimThenBind } from "../tenants/claim.ts";
-import { currentTenant, withTenant } from "../tenants/context.ts";
+import { withTenant } from "../tenants/context.ts";
 import { slackConversationRef } from "./sources/slack.ts";
 import { isDirectChannelType } from "../slack/payloads.ts";
 import { createGmailPushClient, verifyGmailPush, type GmailCursor, type GmailPushConfig } from "./gmail-push.ts";
@@ -270,8 +270,10 @@ export function createLoopIngress(deps: LoopIngressDeps) {
       void process(source.id).catch((error) => swallow("Loop conversation event", error));
       return true;
     },
-    async list(loopId: string) {
-      return (await deps.sources.select({ omit: ["secret"], where: { field: "loopId", anyOfFold: [loopId] } })).filter(
+    async list(loopId: string | readonly string[]) {
+      const ids = typeof loopId === "string" ? [loopId] : loopId;
+      if (!ids.length) return [];
+      return (await deps.sources.select({ omit: ["secret"], where: { field: "loopId", anyOfFold: ids } })).filter(
         (source) => source.kind !== "conversation",
       );
     },
@@ -384,7 +386,7 @@ export function createLoopIngress(deps: LoopIngressDeps) {
         return { status: 404, body: "Not found" };
       const verifier = getVerifier(source.kind === "slack" ? "slack" : "hmac-sha256")!;
       const input = { ...request, secret: source.secret };
-      if (!verifier.verify(input)) return { status: 401, body: "Invalid signature" };
+      if (verifier.verify(input) !== true) return { status: 401, body: "Invalid signature" };
       let payload: unknown;
       try {
         payload = JSON.parse(request.rawBody);
@@ -449,10 +451,10 @@ export function createLoopIngress(deps: LoopIngressDeps) {
         );
         nextCleanupAt = Date.now() + 86_400_000;
       }
-      const sources = await claimThenBind(deps.sources.claimTenants, async () => {
+      const sources = await claimThenBind(deps.sources.claimTenants, async (_claim, tenant) => {
         const enabled = (await deps.sources.entries()).filter(([, source]) => source.enabled);
         for (const [, source] of enabled) if (await deps.enabledFor(source.owner)) await renew(source);
-        return enabled.map(([id]) => ({ tenantId: currentTenant(), id }));
+        return enabled.map(([id]) => ({ tenantId: tenant.id, id }));
       });
       for (const source of sources.flat())
         await withTenant(source.tenantId, () => process(source.id)).catch((error) => swallow("Loop ingestion", error));

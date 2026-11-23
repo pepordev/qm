@@ -1,3 +1,4 @@
+import { testTenant } from "./support/test-tenant.ts";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { brokerCredentialCall, type BrokerFetch } from "../src/api/credential-broker.ts";
@@ -5,6 +6,8 @@ import type { CapabilityClaims } from "../src/auth/capability-token.ts";
 import type { DecryptedServiceCredential, ServiceCredentialReader } from "../src/credentials/keychain.ts";
 import { createPostgresCredentialUsageSink } from "../src/admin/postgres-credential-usage-sink.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
+
+import { installPrincipalLinks } from "../src/directory/person.ts";
 
 const SECRET = "super-secret-bearer";
 
@@ -48,6 +51,7 @@ function captureFetch(): {
 }
 
 const base = (over: Partial<Parameters<typeof brokerCredentialCall>[0]> = {}) => ({
+  tenant: testTenant,
   claims: claims(["x-firehose"]),
   body: { credential: "x-firehose", method: "GET", url: "https://api.x.com/2/tweets/search/recent?query=ai" },
   orgScopeId: "org:default-org",
@@ -65,7 +69,7 @@ test("happy path: injects the secret as Bearer, never exposes it in the result",
   assert.doesNotMatch(JSON.stringify(r.json), new RegExp(SECRET));
   assert.equal(cap.calls.length, 1);
   assert.equal(cap.calls[0]!.headers["Authorization"], `Bearer ${SECRET}`);
-  const used = await usage.list({ slug: "x-firehose" });
+  const used = await usage.list(testTenant, { slug: "x-firehose" });
   assert.equal(used.length, 1);
   assert.equal(used[0]!.host, "api.x.com");
   assert.equal(used[0]!.status, "ok");
@@ -224,13 +228,13 @@ test("WHAT path allowlist: an out-of-allowlist path is refused", async () => {
 test("WHAT path allowlist: percent-encoded parent traversal never escapes the prefix", async () => {
   const mk = () => reader({ slug: "x-firehose", allowedPathPrefixes: ["/2/tweets/search"] });
   const evil = [
-    "https://api.x.com/2/tweets/search/../secrets", // literal
-    "https://api.x.com/2/tweets/search/..%2fsecrets", // encoded slash
-    "https://api.x.com/2/tweets/search/%2e%2e/secrets", // encoded dots (URL-normalized out of prefix)
-    "https://api.x.com/2/tweets/search/%2e%2e%2fsecrets", // fully encoded
-    "https://api.x.com/2/tweets/search/%252e%252e%252fsecrets", // double-encoded
-    "https://api.x.com/2/tweets/search/..%5csecrets", // encoded backslash
-    "https://api.x.com/2/tweets/search/%zz", // undecodable
+    "https://api.x.com/2/tweets/search/../secrets",
+    "https://api.x.com/2/tweets/search/..%2fsecrets",
+    "https://api.x.com/2/tweets/search/%2e%2e/secrets",
+    "https://api.x.com/2/tweets/search/%2e%2e%2fsecrets",
+    "https://api.x.com/2/tweets/search/%252e%252e%252fsecrets",
+    "https://api.x.com/2/tweets/search/..%5csecrets",
+    "https://api.x.com/2/tweets/search/%zz",
   ];
   for (const url of evil) {
     const cap = captureFetch();
@@ -241,7 +245,6 @@ test("WHAT path allowlist: percent-encoded parent traversal never escapes the pr
     assert.match(JSON.stringify(r.json), /path_not_allowed/, url);
     assert.equal(cap.calls.length, 0, `no upstream fetch for ${url}`);
   }
-  // benign lookalikes still pass: dots inside a segment are not dot segments
   const cap = captureFetch();
   const ok = await brokerCredentialCall(
     base({
@@ -312,7 +315,7 @@ test("an upstream fetch error is reported generically (never leaks the URL/heade
   assert.equal(r.status, 502);
   assert.match(JSON.stringify(r.json), /upstream_unreachable/);
   assert.doesNotMatch(JSON.stringify(r.json), new RegExp(SECRET));
-  assert.equal((await usage.list({ slug: "x-firehose" }))[0]!.status, "error");
+  assert.equal((await usage.list(testTenant, { slug: "x-firehose" }))[0]!.status, "error");
 });
 
 test("a missing slug or url is a 400 bad_request", async () => {
@@ -323,7 +326,12 @@ test("a missing slug or url is a 400 bad_request", async () => {
   assert.equal((await brokerCredentialCall(base({ body: { credential: "x-firehose" } }))).status, 400);
 });
 
-test("actor attestation is opt-in and taken from capability claims", async () => {
+test("actor attestation is opt-in and taken from capability claims", async (t) => {
+  installPrincipalLinks({
+    canonical: () => undefined,
+    aliases: (id) => (id === "actor-42" ? ["provider:stable-7"] : []),
+  });
+  t.after(() => installPrincipalLinks(null));
   for (const actor of [undefined, false, true]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall(
@@ -340,13 +348,17 @@ test("actor attestation is opt-in and taken from capability claims", async () =>
     );
     assert.equal(result.status, 200);
     assert.equal(cap.calls[0]!.headers["x-qm-actor"], actor ? "actor-42" : undefined);
+    assert.equal(
+      cap.calls[0]!.headers["x-qm-actor-aliases"],
+      actor ? JSON.stringify(["provider:stable-7"]) : undefined,
+    );
     assert.equal(cap.calls[0]!.headers.Authorization, `Bearer ${SECRET}`);
   }
 });
 
 test("callers cannot supply an actor header even when attestation is disabled", async () => {
   for (const actor of [false, true]) {
-    for (const key of ["x-qm-actor", "X-QM-Actor"]) {
+    for (const key of ["x-qm-actor", "X-QM-Actor", "x-qm-actor-aliases", "X-QM-Actor-Aliases"]) {
       const cap = captureFetch();
       const result = await brokerCredentialCall(
         base({
@@ -356,7 +368,7 @@ test("callers cannot supply an actor header even when attestation is disabled", 
         }),
       );
       assert.equal(result.status, 400);
-      assert.deepEqual(result.json, { error: "reserved_header", message: "x-qm-actor is set only by the broker" });
+      assert.deepEqual(result.json, { error: "reserved_header", message: "actor headers are set only by the broker" });
       assert.equal(cap.calls.length, 0);
     }
   }
@@ -378,7 +390,13 @@ test("actor attestation fails closed for malformed identities and injection conf
     assert.equal(denial.error, "invalid_actor");
     assert.match(denial.message, /1 to 256 visible ASCII characters with POST \/v1\/admin\/principal-links/);
   }
-  for (const injection of [{ actor: "yes" }, { header: "X-QM-Actor" }, { scheme: "Bearer\n" }]) {
+  for (const injection of [
+    { actor: "yes" },
+    { header: "X-QM-Actor" },
+    { header: "X-QM-Actor-Aliases" },
+    { headers: { "x-qm-actor-aliases": "[]" } },
+    { scheme: "Bearer\n" },
+  ]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall(
       base({
@@ -395,6 +413,7 @@ test("actor-attested credentials require exact host while legacy subdomain match
   for (const actor of [false, true]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall({
+      tenant: testTenant,
       claims: claims(["relay"]),
       body: { credential: "relay", url: "https://child.example.test/read" },
       orgScopeId: "org:default-org",
@@ -406,6 +425,7 @@ test("actor-attested credentials require exact host while legacy subdomain match
   }
   const cap = captureFetch();
   const result = await brokerCredentialCall({
+    tenant: testTenant,
     claims: claims(["relay"]),
     body: { credential: "relay", url: "https://example.test/read" },
     orgScopeId: "org:default-org",
@@ -419,6 +439,7 @@ test("actor-attested credentials require exact host while legacy subdomain match
 test("actor attestation rejects alternate ports before sending credentials", async () => {
   const cap = captureFetch();
   const result = await brokerCredentialCall({
+    tenant: testTenant,
     claims: claims(["relay"]),
     body: { credential: "relay", url: "https://example.test:8443/read" },
     orgScopeId: "org:default-org",
