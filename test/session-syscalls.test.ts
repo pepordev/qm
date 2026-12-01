@@ -2634,6 +2634,13 @@ test("coordinator delegation follows the surface and excludes external actors", 
   assert.equal(requiresDelegation({ ...request, swarm: { swarmId: "s1", messageId: "m1", recipientId: "w1" } }), false);
 });
 
+test("ambient turns keep the ordinary toolset because their identity cannot open helpers", () => {
+  const request = { surface: "slack", conversation };
+  assert.equal(requiresDelegation({ ...request, actor: { id: "system:ambient:default-org" } }), false);
+  assert.equal(requiresDelegation({ ...request, actor: { id: "alice" } }), true);
+  assert.equal(requiresDelegation({ ...request, actor: { id: "system:group:proj" } }), true);
+});
+
 async function webChildRig() {
   const r = await rig();
   const webConversation: Conversation = { kind: "dm", threadRef: "web:alex:1", audience: [actor] };
