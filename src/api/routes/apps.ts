@@ -521,6 +521,94 @@ function sendWarmingPage(res: BaseCtx["res"]): void {
   });
   res.end(WARMING_PAGE_HTML);
 }
+function wantsWakingPage(req: BaseCtx["req"], method: string): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
+  const dest = String(req.headers["sec-fetch-dest"] ?? "");
+  if (dest === "document" || dest === "iframe") return true;
+  if (dest) return false;
+  return String(req.headers.accept ?? "").includes("text/html");
+}
+
+function wakingPageHtml(name: string): string {
+  const app = escapeHtml(name);
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waking up ${app}…</title>
+<style>
+  :root{color-scheme:light dark;--bg:#fafaf8;--fg:#1f1f1f;--muted:#6b6b6b;--card:#fff;--line:#ececec;--accent:#f26522}
+  @media (prefers-color-scheme:dark){:root{--bg:#0f0f10;--fg:#f4f4f5;--muted:#a1a1aa;--card:#18181b;--line:#27272a}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);
+    font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .card{width:min(440px,calc(100vw - 32px));background:var(--card);border:1px solid var(--line);border-radius:16px;
+    padding:32px 28px;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.06)}
+  .orb{width:56px;height:56px;margin:0 auto 18px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffb27a,var(--accent));
+    animation:breathe 1.8s ease-in-out infinite}
+  @keyframes breathe{0%,100%{transform:scale(.88);opacity:.75}50%{transform:scale(1);opacity:1}}
+  h1{font-size:1.15rem;margin:0 0 6px}
+  p{margin:0 0 6px;color:var(--muted)}
+  .bar{height:4px;border-radius:4px;background:var(--line);overflow:hidden;margin:20px 0 10px}
+  .bar i{display:block;height:100%;width:35%;border-radius:4px;background:var(--accent);animation:slide 1.4s ease-in-out infinite}
+  @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}
+  .steps{list-style:none;padding:0;margin:14px 0 0;text-align:left;font-size:13.5px}
+  .steps li{color:var(--muted);padding:3px 0}.steps li.done{color:var(--fg)}.steps li.done::before{content:"✓ ";color:var(--accent)}
+  .steps li.now::before{content:"• ";color:var(--accent)}
+  small{color:var(--muted)}
+  button{margin-top:14px;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+  .fail .orb{animation:none;background:#a1a1aa}.fail .bar{display:none}
+</style></head>
+<body><main class="card" id="card" role="status" aria-live="polite">
+<div class="orb"></div>
+<h1 id="title" data-app="${app}">Waking up ${app}</h1>
+<p id="sub">It was paused after a while without visitors. This usually takes under a minute.</p>
+<div class="bar"><i></i></div>
+<ul class="steps"><li id="s1" class="now">Starting the app</li><li id="s2">Waiting for it to answer</li><li id="s3">Opening it</li></ul>
+<p><small id="elapsed">0 s</small></p>
+<button id="retry" hidden>Try again</button>
+</main>
+<script>
+  var started = Date.now(), done = false;
+  var el = function (id) { return document.getElementById(id); };
+  function step(n) { for (var i = 1; i <= 3; i++) el("s" + i).className = i < n ? "done" : i === n ? "now" : ""; }
+  setInterval(function () {
+    if (done) return;
+    var s = Math.round((Date.now() - started) / 1000);
+    el("elapsed").textContent = s + " s";
+    if (s >= 8) step(2);
+  }, 1000);
+  function fail() {
+    done = true;
+    el("card").className = "card fail";
+    el("title").textContent = el("title").getAttribute("data-app") + " is taking too long";
+    el("sub").textContent = "It may have failed to start. Try again, or ask the app owner to check it.";
+    el("retry").hidden = false;
+  }
+  el("retry").onclick = function () { location.reload(); };
+  function poll() {
+    if (Date.now() - started > 300000) return fail();
+    fetch(location.href, { method: "HEAD", cache: "no-store", credentials: "same-origin" }).then(function (r) {
+      if (r.status === 502 || r.status === 503 || r.status === 504) return setTimeout(poll, 2000);
+      done = true; step(3); el("elapsed").textContent = "Ready";
+      setTimeout(function () { location.reload(); }, 300);
+    }).catch(function () { setTimeout(poll, 2000); });
+  }
+  setTimeout(poll, 1500);
+</script></body></html>`;
+}
+
+function sendWakingPage(res: BaseCtx["res"], name: string | undefined): void {
+  if (res.headersSent || res.destroyed || res.writableEnded) {
+    res.end();
+    return;
+  }
+  res.writeHead(503, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "retry-after": "2",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(wakingPageHtml(name || "this app"));
+}
 
 async function proxyReach(
   ctx: BaseCtx,
@@ -531,6 +619,12 @@ async function proxyReach(
 ): Promise<void> {
   const { req, res, deps, url, method } = ctx;
   if (res.destroyed) return;
+  if (reach.status === "waking") {
+    if (wantsWakingPage(req, method)) return sendWakingPage(res, reach.name);
+    res.setHeader("retry-after", "2");
+    res.setHeader("cache-control", "no-store");
+    return sendJson(res, 503, { error: "starting", message: "the app is starting after being idle; retry shortly" });
+  }
   if (reach.status === "not_found") return sendJson(res, 404, { error: "not_found" });
   if (reach.status === "denied") return sendJson(res, 403, { error: "forbidden", message: "not in the app's scope" });
   const { host, port } = reach.endpoint;
@@ -1431,6 +1525,8 @@ async function fetchApp(ctx: ApiCtx): Promise<void> {
     });
   }
   const reach = await app.reachApp(params.id!, viewer);
+  if (reach.status === "waking")
+    return sendJson(res, 503, { error: "starting", message: "the app is starting after being idle; retry shortly" });
   if (reach.status !== "ok") return sendJson(res, 404, { error: "not_found" });
   try {
     const response = await fetchAppResponse(reach, path, maxBytes);
