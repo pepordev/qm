@@ -147,6 +147,19 @@ spec:
           {{- $_ := set $wired "KUBERNETES_SANDBOX_USER_NAMESPACE" (toString $ks.userNamespace) }}
           {{- $_ := set $wired "KUBERNETES_SANDBOX_API_URL" ($ks.coreApiUrl | default (printf "http://%s:%v" (printf $svcHost "core") $svc.port)) }}
           {{- end }}
+          {{- if $root.Values.kubernetesDeploy.enabled }}
+          {{- $kd := $root.Values.kubernetesDeploy }}
+          {{- $_ := set $wired "DEPLOY_PROVIDER" "kubernetes" }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_NAMESPACE" (include "qm.appsNamespace" $root) }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_IMAGE" ($kd.image | default $root.Values.kubernetesSandbox.image) }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_STORAGE_SIZE" (toString $kd.storage.size) }}
+          {{- with ($kd.storage.storageClassName | default $root.Values.kubernetesSandbox.storage.storageClassName) }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_STORAGE_CLASS" . }}
+          {{- end }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_CPUS" (toString $kd.resources.cpus) }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_MEMORY_MB" (toString $kd.resources.memoryMb) }}
+          {{- $_ := set $wired "KUBERNETES_DEPLOY_EPHEMERAL_STORAGE" (toString $kd.resources.ephemeralStorage) }}
+          {{- end }}
           {{- if $root.Values.auth.enabled }}
           {{- $issuer := printf "%s/idp" $base }}
           {{- $broker := "http://127.0.0.1:8099" }}

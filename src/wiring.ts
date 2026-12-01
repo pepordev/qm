@@ -171,6 +171,10 @@ import { createAwsDeployProvider, type StoredDeployBody } from "./deploy/aws-dep
 import { createFlyDeployProvider, type FlyMachineConfig } from "./deploy/fly-deploy-provider.ts";
 import { createPorterDeployProvider, type StoredPorterDeployBody } from "./deploy/porter-deploy-provider.ts";
 import {
+  createKubernetesDeployProvider,
+  type StoredKubernetesDeployBody,
+} from "./deploy/kubernetes-deploy-provider.ts";
+import {
   createE2bDeployProvider,
   E2B_DEPLOY_IDLE_TIMEOUT_SEC,
   type StoredE2bDeployBody,
@@ -1829,6 +1833,24 @@ export function buildApp(
         ...(e2b.namePrefix ? { namePrefix: e2b.namePrefix } : {}),
         advisoryLock,
         store: artifactMap<StoredE2bDeployBody>("e2b_deploy_bodies"),
+        onError: sandboxOnError,
+      });
+    },
+    kubernetes: () => {
+      const ks = config.kubernetesSandbox;
+      const kd = config.kubernetesDeploy;
+      if (!kd.image) throw new Error("DEPLOY_PROVIDER=kubernetes requires KUBERNETES_DEPLOY_IMAGE");
+      return createKubernetesDeployProvider({
+        ...kd,
+        image: kd.image,
+        inCluster: ks.inCluster,
+        userNamespace: ks.userNamespace,
+        ...(ks.runtimeClassName ? { runtimeClassName: ks.runtimeClassName } : {}),
+        ...(ks.nodeSelector ? { nodeSelector: ks.nodeSelector } : {}),
+        ...(ks.tolerations ? { tolerations: ks.tolerations as V1Toleration[] } : {}),
+        ...(ks.imagePullSecrets ? { imagePullSecrets: ks.imagePullSecrets } : {}),
+        advisoryLock,
+        store: artifactMap<StoredKubernetesDeployBody>("kubernetes_deploy_bodies"),
         onError: sandboxOnError,
       });
     },

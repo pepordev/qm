@@ -5,7 +5,7 @@ import { commitShaSchema } from "../util/ids.ts";
 import { isDnsName } from "../../plugins/chassis/src/dns-label.ts";
 
 export interface DeploySettings {
-  deployProvider: "docker" | "aws" | "fly" | "porter" | "e2b" | "render";
+  deployProvider: "docker" | "aws" | "fly" | "porter" | "e2b" | "render" | "kubernetes";
   deployAppsDomain?: string;
   deployAppsSessionSecret?: string;
   deployAppsLoginUrl?: string;
@@ -14,6 +14,7 @@ export interface DeploySettings {
   porterDeploy: PorterDeployEnv;
   awsDeploy: AwsDeployEnv;
   flyDeploy: FlyDeployEnv;
+  kubernetesDeploy: KubernetesDeployEnv;
 }
 
 function renderRegion(env: NodeJS.ProcessEnv): string {
@@ -107,6 +108,42 @@ function porterDeployEnv(env: NodeJS.ProcessEnv): PorterDeployEnv {
     ...(visibility ? { visibility } : {}),
     ...(env.PORTER_SANDBOX_NAME_PREFIX ? { namePrefix: env.PORTER_SANDBOX_NAME_PREFIX } : {}),
     ...(ttlSec !== undefined ? { ttlSec } : {}),
+  };
+}
+
+interface KubernetesDeployEnv {
+  namespace?: string;
+  image?: string;
+  storageClassName?: string;
+  storageSize?: string;
+  cpus?: number;
+  memoryMb?: number;
+  ephemeralStorage?: string;
+  apiUrl?: string;
+  namePrefix?: string;
+}
+
+function kubernetesDeployEnv(env: NodeJS.ProcessEnv): KubernetesDeployEnv {
+  const trimmed = (value: string | undefined) => value?.trim() || undefined;
+  const namespace = trimmed(env.KUBERNETES_DEPLOY_NAMESPACE),
+    image = trimmed(env.KUBERNETES_DEPLOY_IMAGE) ?? trimmed(env.KUBERNETES_SANDBOX_IMAGE),
+    storageClassName = trimmed(env.KUBERNETES_DEPLOY_STORAGE_CLASS) ?? trimmed(env.KUBERNETES_SANDBOX_STORAGE_CLASS),
+    storageSize = trimmed(env.KUBERNETES_DEPLOY_STORAGE_SIZE),
+    ephemeralStorage = trimmed(env.KUBERNETES_DEPLOY_EPHEMERAL_STORAGE),
+    apiUrl = trimmed(env.KUBERNETES_DEPLOY_API_URL) ?? trimmed(env.KUBERNETES_SANDBOX_API_URL),
+    namePrefix = trimmed(env.KUBERNETES_DEPLOY_NAME_PREFIX);
+  if (env.DEPLOY_PROVIDER === "kubernetes" && !image)
+    throw new Error("DEPLOY_PROVIDER=kubernetes requires KUBERNETES_DEPLOY_IMAGE (or KUBERNETES_SANDBOX_IMAGE)");
+  return {
+    ...(namespace ? { namespace } : {}),
+    ...(image ? { image } : {}),
+    ...(storageClassName ? { storageClassName } : {}),
+    ...(storageSize ? { storageSize } : {}),
+    ...(ephemeralStorage ? { ephemeralStorage } : {}),
+    ...(apiUrl ? { apiUrl } : {}),
+    ...(namePrefix ? { namePrefix } : {}),
+    ...optNum(env, "KUBERNETES_DEPLOY_CPUS", "cpus"),
+    ...optNum(env, "KUBERNETES_DEPLOY_MEMORY_MB", "memoryMb"),
   };
 }
 
@@ -300,10 +337,11 @@ export function deploySettings(env: NodeJS.ProcessEnv, publicUrl: string | undef
     deployProvider !== "fly" &&
     deployProvider !== "porter" &&
     deployProvider !== "e2b" &&
-    deployProvider !== "render"
+    deployProvider !== "render" &&
+    deployProvider !== "kubernetes"
   ) {
     throw new Error(
-      `DEPLOY_PROVIDER=${JSON.stringify(deployProvider)} is not recognized (expected aws, docker, fly, porter, e2b, or render)`,
+      `DEPLOY_PROVIDER=${JSON.stringify(deployProvider)} is not recognized (expected aws, docker, fly, porter, e2b, render, or kubernetes)`,
     );
   }
   return {
@@ -319,5 +357,6 @@ export function deploySettings(env: NodeJS.ProcessEnv, publicUrl: string | undef
     },
     ...(deployAppsDomain ? { deployAppsDomain } : {}),
     flyDeploy: flyDeployEnv(env),
+    kubernetesDeploy: kubernetesDeployEnv(env),
   };
 }
