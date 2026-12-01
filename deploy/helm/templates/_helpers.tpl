@@ -73,3 +73,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- define "qm.sandboxManager" -}}
 {{- printf "%s-sandbox-manager" (include "qm.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+
+{{- define "qm.appsNamespace" -}}
+{{- .Values.kubernetesDeploy.namespace | default (printf "%s-apps" (include "qm.fullname" .)) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

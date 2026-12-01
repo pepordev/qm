@@ -582,3 +582,69 @@ test("Helm points core at Vault, and projects a login token only when the chart 
   assert.equal(deployment(without).spec.template.spec.volumes, undefined);
   assert.equal(env(without).VAULT_ADDR, undefined);
 });
+
+const appValues = { ...sandboxValues, kubernetesDeploy: { enabled: true } };
+
+test("Helm wires the Kubernetes deploy provider to its own apps namespace", options, () => {
+  const resources = render(appValues);
+  const coreEnv = env(resources, "core");
+  assert.equal(coreEnv.DEPLOY_PROVIDER, "kubernetes");
+  assert.equal(coreEnv.KUBERNETES_DEPLOY_NAMESPACE, "test-qm-apps");
+  assert.equal(
+    coreEnv.KUBERNETES_DEPLOY_IMAGE,
+    "registry.example/qm-sandbox@sha256:abc",
+    "defaults to the sandbox image",
+  );
+  assert.equal(coreEnv.KUBERNETES_DEPLOY_STORAGE_CLASS, "az-disk-retain", "defaults to the sandbox storage class");
+  assert.equal(coreEnv.KUBERNETES_DEPLOY_STORAGE_SIZE, "1Gi");
+  assert.equal(env(render(sandboxValues), "core").DEPLOY_PROVIDER, undefined, "off unless enabled");
+
+  const objects = resources as unknown as SandboxObject[];
+  const inApps = objects.filter((o) => o.metadata.namespace === "test-qm-apps");
+  const role = inApps.find((o) => o.kind === "Role");
+  assert.deepEqual(role!.rules!.flatMap((r) => r.resources).toSorted(), [
+    "persistentvolumeclaims",
+    "pods",
+    "pods/exec",
+  ]);
+  const verbs = Object.fromEntries(role!.rules!.flatMap((r) => r.resources.map((res) => [res, r.verbs])));
+  assert.ok(!verbs.persistentvolumeclaims!.includes("delete"), "app data is never deleted by core");
+  assert.deepEqual(inApps.find((o) => o.kind === "RoleBinding")?.subjects, [
+    { kind: "ServiceAccount", name: "test-qm-sandbox-manager", namespace: "default" },
+  ]);
+  const policy = inApps.find((o) => o.kind === "NetworkPolicy");
+  assert.equal((policy!.spec!.ingress as unknown[]).length, 1, "only core reaches apps");
+  const internet = policy!.spec!.egress!.flatMap((e) => e.to).find((t) => t.ipBlock)?.ipBlock;
+  assert.ok(internet?.except?.includes("10.0.0.0/8") && internet.except.includes("169.254.0.0/16"));
+  const vap = objects.find(
+    (o) => o.kind === "ValidatingAdmissionPolicy" && o.metadata.name === "test-qm-apps-app-pods",
+  );
+  const rules = vap!.spec!.validations!.map((v) => v.expression).join("\n");
+  for (const needle of ["envFrom", "valueFrom", "hostUsers", '"registry.example/qm-sandbox@"'])
+    assert.ok(rules.includes(needle), `app admission policy checks ${needle}`);
+  assert.equal(inApps.find((o) => o.kind === "ResourceQuota")?.spec?.hard?.pods, "30");
+});
+
+test("Helm rejects unsafe Kubernetes deploy settings", options, () => {
+  const kd = { enabled: true };
+  assert.throws(() => render({ kubernetesDeploy: kd }), /requires kubernetesSandbox.enabled/);
+  assert.throws(
+    () => render({ ...appValues, kubernetesDeploy: { ...kd, namespace: "default" } }),
+    /must differ|default/,
+  );
+  assert.throws(
+    () => render({ ...appValues, kubernetesDeploy: { ...kd, namespace: "test-qm-sandboxes" } }),
+    /must differ from the release and sandbox namespaces/,
+  );
+  assert.throws(
+    () => render({ ...appValues, kubernetesDeploy: { ...kd, createNamespace: false } }),
+    /allowExistingNamespace/,
+  );
+  assert.doesNotThrow(() =>
+    render({ ...appValues, kubernetesDeploy: { ...kd, createNamespace: false, allowExistingNamespace: true } }),
+  );
+  assert.throws(
+    () => render({ ...appValues, services: { core: { env: { DEPLOY_PROVIDER: "docker" } } } }),
+    /configure DEPLOY_PROVIDER through kubernetesDeploy/,
+  );
+});
