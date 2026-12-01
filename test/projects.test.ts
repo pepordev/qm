@@ -29,7 +29,7 @@ import {
   createIsCurrentSharedScopeMember,
   createMembershipControlsScope,
 } from "../src/resolution/scope-membership.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { runNowSettled } from "./support/settle.ts";
 import { singleProcessDeps } from "./support/single-process.ts";
@@ -37,6 +37,7 @@ import { testMap, testDeployBackings, testDatabaseUrl } from "./support/test-dat
 import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 import { isAgentReply } from "../src/sessions/items.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
 
 const asMember = { actorId: "member" };
 const asOwner = { actorId: "owner" };
@@ -107,9 +108,9 @@ test("batched loop administration preserves scope rules and observes membership 
     const project = await built.projects.create({ name: "Shared", ownerId: "owner" });
     await built.projects.addMember(project.id, "owner", "member");
     const cases = [
-      { owner: "member", ownerScopeId: "personal:member" },
-      { owner: "U_MEMBER", ownerScopeId: "personal:U_MEMBER" },
-      { owner: "other", ownerScopeId: "personal:other" },
+      { owner: "member", ownerScopeId: personalScope("member") },
+      { owner: "U_MEMBER", ownerScopeId: personalScope("U_MEMBER") },
+      { owner: "other", ownerScopeId: personalScope("other") },
       { owner: "owner", ownerScopeId: projectScopeId(project.id) },
       { owner: "other", ownerScopeId: "channel:C_PRIVATE" },
       { owner: "other", ownerScopeId: "channel:C_PUBLIC" },
@@ -292,6 +293,7 @@ test("managed groups override Slack membership and historical sessions grant no 
       groupMember: async (_groupId: string, principalId: string) => principalId === "outsider",
       channelPrivacy: async (channelId: string) => channelId !== "public-channel",
       list: async () => [{ principalId: "owner" }, { principalId: "outsider" }],
+      rosterPrincipalIds: async (kind: string) => [kind === "channel" ? "owner" : "outsider"],
       channelMembership: async (channelId: string, principalId: string) =>
         channelId === "private-channel" ? principalId === "owner" : undefined,
       groupMembership: async (groupId: string, principalId: string) =>
@@ -412,7 +414,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.ok(projectRoutes.every((route) => route.auth === "either"));
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-lean-")) }));
   await configureCommandRules(built.config);
-  const server = createInsecureTestServer(built.app, {});
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
@@ -556,13 +558,13 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     canReadScope: (principalId, scopeId) => built.app.belongsToScope(principalId, scopeId),
   });
   const publishedApp = await deploy.deploy({
-    ownerScopeId: "personal:owner",
+    ownerScopeId: personalScope("owner"),
     createdBy: "owner",
     entrypoint: "node server.js",
     files: [{ path: "server.js", data: "console.log('ready')" }],
   });
   await deployAcl.grant(tenant, {
-    ownerScopeId: "personal:owner",
+    ownerScopeId: personalScope("owner"),
     ref: `deployment:${publishedApp.id}`,
     granteeScopeId: scope,
     permission: "read",
@@ -1072,7 +1074,7 @@ test("linking a just-created channel refreshes the surface directory and retries
 
 test("Project slack-channel routes gate on visibility and workspace use, and sync the channel roster", async (t) => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-slack-")) }));
-  const server = createInsecureTestServer(built.app, {});
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
@@ -1194,7 +1196,7 @@ test("a project can add a signed-in principal on an app whose directory is never
       emailAuthPrincipals: ["dana@acme.com"],
     }),
   );
-  const session = await built.sessions.getOrCreateByThread("web:rex", "dm", "personal:rex@acme.com");
+  const session = await built.sessions.getOrCreateByThread("web:rex", "dm", personalScope("rex@acme.com"));
   await built.sessions.addParticipant(session.id, "rex@acme.com");
 
   const project = (await built.app.createProject("dana@acme.com", "demo"))!;
@@ -1369,7 +1371,7 @@ test("ProjectStore delete refuses an owner who has been deactivated", async () =
 
 test("the delete-project route leaves the project unlisted instead of reporting success and keeping it", async (t) => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-")) }));
-  const server = createInsecureTestServer(built.app, {});
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   await built.app.upsertDirectory([{ principalId: "owner", displayName: "Owner", type: "internal" }]);
@@ -1387,7 +1389,7 @@ test("the delete-project route leaves the project unlisted instead of reporting 
 
 test("a delete-project request naming no principal is a bad request rather than a silent no-op", async (t) => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-nobody-")) }));
-  const server = createInsecureTestServer(built.app, {});
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   await built.app.upsertDirectory([{ principalId: "owner", displayName: "Owner", type: "internal" }]);
@@ -1401,7 +1403,7 @@ test("a delete-project request naming no principal is a bad request rather than 
 
 test("a non-owner's delete-project request is refused instead of removing someone else's project", async (t) => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-delete-intruder-")) }));
-  const server = createInsecureTestServer(built.app, {});
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   await built.app.upsertDirectory([
