@@ -72,6 +72,43 @@ kubernetesSandbox:
       - 192.168.0.0/16
     extraExceptCIDRs: []
 
+# pdev: DEPLOY_PROVIDER=kubernetes. Published apps run as pods in their own namespace; core proxies
+# /d/<app>/ to them after its access check. Requires kubernetesSandbox.enabled (core service account,
+# runtime class, node selector, tolerations, pull secrets and user namespace are shared with sandboxes).
+kubernetesDeploy:
+  enabled: false
+  # Defaults to kubernetesSandbox.image; the image needs sh, tar, head and the app runtimes.
+  image: ""
+  namespace: ""
+  createNamespace: true
+  allowExistingNamespace: false
+  podSecurityEnforce: baseline
+  storage:
+    # Empty: kubernetesSandbox.storage.storageClassName.
+    storageClassName: ""
+    size: 1Gi
+  resources:
+    cpus: 0.5
+    memoryMb: 512
+    ephemeralStorage: 2Gi
+  admissionPolicy:
+    enabled: true
+  resourceQuota:
+    enabled: true
+    hard:
+      pods: "30"
+      persistentvolumeclaims: "100"
+      requests.storage: 100Gi
+      limits.cpu: "15"
+      limits.memory: 30Gi
+  networkPolicy:
+    enabled: true
+    egressExceptCIDRs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    extraExceptCIDRs: []
+
 auth:
   enabled: true
 

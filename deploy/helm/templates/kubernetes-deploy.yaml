@@ -1,0 +1,209 @@
+{{- /* pdev: DEPLOY_PROVIDER=kubernetes — published apps run as pods in their own namespace. */}}
+{{- if .Values.kubernetesDeploy.enabled }}
+{{- $kd := .Values.kubernetesDeploy }}
+{{- $ks := .Values.kubernetesSandbox }}
+{{- $namespace := include "qm.appsNamespace" . }}
+{{- $manager := include "qm.sandboxManager" . }}
+{{- if not $ks.enabled }}
+{{- fail "kubernetesDeploy.enabled requires kubernetesSandbox.enabled (core's service account and pod placement come from it)" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $namespace) }}
+{{- fail "kubernetesDeploy.namespace must be a valid namespace name" }}
+{{- end }}
+{{- if or (eq $namespace .Release.Namespace) (eq $namespace (include "qm.sandboxNamespace" .)) }}
+{{- fail "kubernetesDeploy.namespace must differ from the release and sandbox namespaces" }}
+{{- end }}
+{{- if or (eq $namespace "default") (hasPrefix "kube-" $namespace) }}
+{{- fail "kubernetesDeploy.namespace must not be default or a kube-* system namespace" }}
+{{- end }}
+{{- if and (not $kd.createNamespace) (not $kd.allowExistingNamespace) }}
+{{- fail "kubernetesDeploy.createNamespace=false grants pod and exec rights in an existing namespace; set kubernetesDeploy.allowExistingNamespace=true to confirm it is dedicated to apps" }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$" (toString $kd.storage.size)) }}
+{{- fail "kubernetesDeploy.storage.size must be a Kubernetes quantity, e.g. 1Gi" }}
+{{- end }}
+{{- range $source := list .Values.env .Values.services.core.env }}
+{{- range $key, $value := $source }}
+{{- if or (eq $key "DEPLOY_PROVIDER") (hasPrefix "KUBERNETES_DEPLOY_" $key) }}
+{{- fail (printf "configure %s through kubernetesDeploy values when it is enabled" $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $image := $kd.image | default $ks.image }}
+{{- $imageRepo := regexReplaceAll "(@sha256:[a-f0-9]+|:[^/:@]+)$" $image "" }}
+{{- if $kd.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: {{ $kd.podSecurityEnforce }}
+    pod-security.kubernetes.io/warn: restricted
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $manager }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $manager }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $manager }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $manager }}
+    namespace: {{ .Release.Namespace }}
+{{- if $kd.admissionPolicy.enabled }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $namespace }}-app-pods
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: app-manager
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ $manager }}"
+  variables:
+    - name: containers
+      expression: object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: "!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false)"
+      message: app pods must not share host namespaces
+    - expression: object.spec.?serviceAccountName.orValue("default") == "default" && object.spec.?automountServiceAccountToken.orValue(true) == false
+      message: app pods must use the default service account without a token
+    - expression: object.spec.?volumes.orValue([]).all(v, has(v.emptyDir) || has(v.persistentVolumeClaim))
+      message: app pods may only mount emptyDir and persistentVolumeClaim volumes
+    - expression: >-
+        variables.containers.all(c,
+          !c.?securityContext.?privileged.orValue(false) &&
+          c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false &&
+          "ALL" in c.?securityContext.?capabilities.?drop.orValue([]) &&
+          size(c.?securityContext.?capabilities.?add.orValue([])) == 0 &&
+          c.?ports.orValue([]).all(p, !has(p.hostPort)) &&
+          c.?envFrom.orValue([]).size() == 0 &&
+          c.?env.orValue([]).all(e, !has(e.valueFrom)))
+      message: app containers must be unprivileged, drop all capabilities, expose no host ports and read no Secrets
+    - expression: variables.containers.all(c, c.image.startsWith("{{ $imageRepo }}:") || c.image.startsWith("{{ $imageRepo }}@"))
+      message: app containers must use the configured app image repository
+    {{- with $ks.runtimeClassName }}
+    - expression: object.spec.?runtimeClassName.orValue("") == "{{ . }}"
+      message: app pods must use the configured runtime class
+    {{- end }}
+    {{- if $ks.userNamespace }}
+    - expression: object.spec.?hostUsers.orValue(true) == false
+      message: app pods must run in a user namespace
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $namespace }}-app-pods
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $namespace }}-app-pods
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $namespace }}
+{{- end }}
+{{- if $kd.resourceQuota.enabled }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "qm.fullname" . }}-apps
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml $kd.resourceQuota.hard | nindent 4 }}
+{{- end }}
+{{- if $kd.networkPolicy.enabled }}
+{{- $except := concat ($kd.networkPolicy.egressExceptCIDRs | default list) ($kd.networkPolicy.extraExceptCIDRs | default list) (list "169.254.0.0/16" "100.64.0.0/10") | uniq }}
+---
+# Apps are reachable only from core (which proxies /d/<app>/ after its access check); they may call
+# core's API, DNS and the internet, but no other cluster or private address.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qm.fullname" . }}-apps
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "qm.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      qm.dev/app: "true"
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "qm.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: core
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "qm.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: core
+      ports:
+        - { protocol: TCP, port: {{ .Values.services.core.port }} }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml $except | nindent 14 }}
+{{- end }}
+{{- end }}
