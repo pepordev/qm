@@ -121,3 +121,34 @@ test("a recently-healthy upstream keeps the full dial timeout for slow pages", a
     await new Promise<void>((r) => upstream.close(() => r()));
   }
 });
+
+test("pdev: a waking app gets the waiting room for page and app-frame loads, JSON for scripts", async () => {
+  const app = {
+    tenantFor: async () => TEST_TENANT,
+    reachApp: async () => ({ status: "waking", name: "adp-status" }),
+  } as unknown as App;
+  const server = createInsecureTestServer(app, testCore());
+  server.listen(0);
+  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+  try {
+    for (const headers of [
+      { accept: "text/html", "sec-fetch-dest": "document" },
+      { accept: "text/html", "sec-fetch-dest": "iframe" },
+      { accept: "text/html" },
+    ]) {
+      const res = await fetch(`${base}/d/some-id/`, { headers });
+      assert.equal(res.status, 503);
+      assert.match(String(res.headers.get("content-type")), /text\/html/);
+      assert.equal(res.headers.get("retry-after"), "2");
+      const body = await res.text();
+      assert.match(body, /Waking up adp-status/);
+      assert.match(body, /location\.reload/);
+    }
+    const api = await fetch(`${base}/d/some-id/api/status`, { headers: { accept: "*/*", "sec-fetch-dest": "empty" } });
+    assert.equal(api.status, 503);
+    assert.equal(api.headers.get("retry-after"), "2");
+    assert.equal(((await api.json()) as { error: string }).error, "starting");
+  } finally {
+    server.close();
+  }
+});
