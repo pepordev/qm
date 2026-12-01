@@ -15,6 +15,7 @@ import type { CoreSearch } from "../search/core-search.ts";
 import type {
   ChildIsolation,
   ChildIsolationMode,
+  Principal,
   ScopeId,
   Session,
   SpawnMeta,
@@ -59,10 +60,15 @@ export function isSubagentThreadRef(threadRef: string): boolean {
   return threadRef.startsWith(SUBAGENT_THREAD_PREFIX);
 }
 
+const AMBIENT_ACTOR_PREFIX = "system:ambient:";
+
 export function requiresDelegation(
-  request: Pick<OrchestratorInput, "surface" | "surfaceTools" | "conversation" | "swarm" | "surfaceOrigin">,
+  request: Pick<OrchestratorInput, "surface" | "surfaceTools" | "conversation" | "swarm" | "surfaceOrigin"> & {
+    actor?: Pick<Principal, "id">;
+  },
 ): boolean {
   return (
+    !request.actor?.id.startsWith(AMBIENT_ACTOR_PREFIX) &&
     request.surfaceOrigin?.audience !== "external" &&
     !request.swarm &&
     !isSubagentThreadRef(request.conversation.threadRef) &&
