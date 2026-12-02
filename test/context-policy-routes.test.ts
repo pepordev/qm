@@ -205,7 +205,7 @@ test("a stale baseUpdatedAt bounces instead of reverting a concurrent edit", asy
 
 test("a project with a home channel reads and writes the channel's policy, which Slack ambient uses", async () => {
   const store = createPostgresChannelPolicyStore(testDatabaseUrl());
-  await store.set("C-HOME", "", { setBy: "owner", bots: { "adp-upgrade-ci": { mode: "user" } } });
+  await store.set("C-HOME", "", { setBy: "owner", bots: { B0ADPCI: { name: "adp-upgrade-ci" } } });
   const homeChannels = { "web-project-p1": "C-HOME" };
   const read = makeCtx({
     url: "http://x/v1/contexts/group:web-project-p1/ambient-policy?principalId=alice",
@@ -215,14 +215,14 @@ test("a project with a home channel reads and writes the channel's policy, which
   });
   await getContextPolicy(read.ctx);
   assert.equal(read.out.status, 200);
-  const policy = (read.out.body as { policy: { bots: Record<string, { mode: string }>; updatedAt: number } }).policy;
-  assert.equal(policy.bots["adp-upgrade-ci"]!.mode, "user");
+  const policy = (read.out.body as { policy: { bots: Record<string, { name?: string }>; updatedAt: number } }).policy;
+  assert.deepEqual(policy.bots, { B0ADPCI: { name: "adp-upgrade-ci" } });
 
   const write = makeCtx({
     body: {
       principalId: "alice",
       orders: "watch the pipeline",
-      bots: { "adp-upgrade-ci": { mode: "action" } },
+      bots: { B0ADPCI: { name: "adp-upgrade-ci" }, B0DEPLOY: { name: "deploybot" } },
       baseUpdatedAt: policy.updatedAt,
     },
     scope: "group:web-project-p1",
@@ -232,6 +232,6 @@ test("a project with a home channel reads and writes the channel's policy, which
   });
   await setContextPolicy(write.ctx);
   assert.equal(write.out.status, 200);
-  assert.equal((await store.get("C-HOME"))?.bots["adp-upgrade-ci"]?.mode, "action");
+  assert.deepEqual(Object.keys((await store.get("C-HOME"))?.bots ?? {}).sort(), ["B0ADPCI", "B0DEPLOY"]);
   assert.equal(await store.get("web-project-p1"), null);
 });
