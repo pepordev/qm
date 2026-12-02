@@ -72,6 +72,7 @@ export interface Config extends SandboxSettings, DeploySettings {
   databaseCaCert?: string;
   databaseCaCertFile?: string;
   databasePoolUrl?: string;
+  databasePoolProcesses?: number;
   databasePoolCaCert?: string;
   securityPosture: SecurityPosture;
   sharingPosture: SharingPosture;
@@ -593,6 +594,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     orgId: env.ORG_ID ?? DEFAULT_ORG_ID,
     ...(env.DATABASE_URL ? { databaseUrl: env.DATABASE_URL } : {}),
     ...(env.DATABASE_POOL_URL ? { databasePoolUrl: env.DATABASE_POOL_URL } : {}),
+    ...optNum(env, "DATABASE_POOL_PROCESSES", "databasePoolProcesses"),
     ...(env.DATABASE_POOL_CA_CERT ? { databasePoolCaCert: env.DATABASE_POOL_CA_CERT } : {}),
     ...(env.DATABASE_CA_CERT ? { databaseCaCert: env.DATABASE_CA_CERT } : {}),
     ...(env.DATABASE_CA_CERT_FILE ? { databaseCaCertFile: env.DATABASE_CA_CERT_FILE } : {}),

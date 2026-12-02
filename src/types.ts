@@ -135,6 +135,7 @@ export interface SpawnMeta {
   surfaceOrigin?: TurnSurfaceOrigin;
   surfaceTools?: boolean;
   liveReplies?: boolean;
+  gatewayContext?: GatewayContext;
   deliveryCandidates?: TurnRequest["deliveryCandidates"];
   origin?: TurnOrigin;
   openFingerprint?: string;
@@ -193,6 +194,7 @@ export interface Session {
   goal?: { objective: string; activeMs: number; runningSince?: number; floor?: Record<string, number> };
   subagents?: { running: number; waiting: number };
   workingSince?: number;
+  workingRun?: string;
   purpose?: string;
 }
 
@@ -373,15 +375,15 @@ export interface OverheardMessage {
 }
 
 export type TurnOrigin =
-  | { kind: "human"; messageTs?: string; entryTs?: string }
-  | { kind: "ambient"; entryTs?: string; live?: boolean }
+  | { kind: "human"; id?: string; messageTs?: string; entryTs?: string }
+  | { kind: "ambient"; id?: string; entryTs?: string; live?: boolean }
   | {
       kind: "automation";
       screenData?: string;
       destination?: Destination;
       fire?: true;
     }
-  | { kind: "direct" };
+  | { kind: "direct"; id?: string };
 
 export interface ClientToolDeclaration {
   name: string;
@@ -546,7 +548,13 @@ export interface TurnResult {
   reactions?: string[];
   reason?: string;
   refusalKind?:
-    "security_quarantine" | "model_budget" | "approval_denied" | "internal_only" | "linked_bot" | "persona_access";
+    | "security_quarantine"
+    | "model_budget"
+    | "approval_denied"
+    | "internal_only"
+    | "linked_bot"
+    | "persona_access"
+    | "project_version_changed";
   errorCode?: string;
   adminUrl?: string;
   runId?: string;

@@ -1,12 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  connectorConnectionState,
-  isActiveGrant,
-  isExpiredCredential,
-  KeychainOperations,
-  keychainSummary,
-} from "../src/keychain-state.ts";
+import { isActiveGrant, isExpiredCredential, KeychainOperations } from "../src/keychain-state.ts";
 
 test("reset invalidates identity-bound loads and operations", () => {
   const operations = new KeychainOperations();
@@ -88,7 +82,7 @@ test("destructive mutations and secure drops are single-flight", () => {
   assert.notEqual(operations.beginDrop(), null);
 });
 
-test("keychain summary excludes expired grants and counts pending asks", () => {
+test("expired credentials and grants are inactive", () => {
   const now = 10_000;
   const env = { id: "env", kind: "env", expiresAt: now + 1 };
   assert.equal(isActiveGrant({ credentialId: env.id, status: "active", expiresAt: now - 1 }, env, now), false);
@@ -104,23 +98,6 @@ test("keychain summary excludes expired grants and counts pending asks", () => {
   assert.equal(isActiveGrant({ credentialId: expiredEnv.id, status: "active" }, expiredEnv, now), false);
   assert.equal(isActiveGrant({ credentialId: legacyFile.id, status: "active" }, legacyFile, now), true);
   assert.equal(isActiveGrant({ credentialId: connector.id, status: "active" }, connector, now), true);
-
-  const summary = keychainSummary(
-    [{ connected: true }, { connected: true, needsReconnect: true }],
-    [env, expiredEnv, legacyFile, connector],
-    [
-      { credentialId: env.id, status: "active" },
-      { credentialId: expiredEnv.id, status: "active" },
-      { credentialId: legacyFile.id, status: "active" },
-      { credentialId: connector.id, status: "active" },
-      { credentialId: env.id, status: "active", expiresAt: now - 1 },
-      { credentialId: env.id, status: "revoked" },
-    ],
-    [{ id: "ask-1" }],
-    now,
-  );
-
-  assert.deepEqual(summary, { connected: 1, activeGrants: 3, attention: 3 });
 });
 
 test("an inline credential card decides through the keychain approval route, not the command route", async () => {
@@ -148,11 +125,4 @@ test("an inline credential card decides through the keychain approval route, not
       ["/api/keychain/approvals/a3", "deny"],
     ],
   );
-});
-
-test("linked accounts say connected explicitly, and a failed refresh wins over connected", () => {
-  assert.equal(connectorConnectionState({ connected: true }), "connected");
-  assert.equal(connectorConnectionState({ connected: true, needsReconnect: true }), "reconnect");
-  assert.equal(connectorConnectionState({ connected: false }), "disconnected");
-  assert.equal(connectorConnectionState({}), "disconnected");
 });

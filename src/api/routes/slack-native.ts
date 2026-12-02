@@ -16,8 +16,7 @@ export async function nativeSlackConfigured(ctx: ApiCtx): Promise<boolean> {
   }
 }
 
-export async function nativeSlackConnection(ctx: ApiCtx) {
-  const principal = ctx.actor!.p;
+export async function nativeSlackConnection(ctx: ApiCtx, principal = ctx.actor!.p) {
   for (const id of personIds(principal)) {
     for (const accountType of ACCOUNT_TYPES) {
       const auth = await ctx.deps.connectorTokens.connectorDerivedAuth("slack.com", id, accountType);
@@ -35,7 +34,7 @@ export async function nativeSlackConnection(ctx: ApiCtx) {
       };
       const identity = await call("auth.test");
       if (!identity.ok || identity.bot_id || !identity.user_id || !identity.team_id) continue;
-      const member = await ctx.deps.directory.getBySlackId(identity.user_id);
+      const member = (await ctx.deps.directory.getBySlackIds([identity.user_id])).get(identity.user_id);
       if (!member || member.type !== "internal" || !samePerson(member.principalId, principal)) continue;
       const installation = await ctx.deps.slackInstallation.get();
       let teamId = installation?.teamId;

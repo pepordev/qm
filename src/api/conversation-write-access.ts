@@ -1,5 +1,5 @@
 import type { Principal, TurnRequest } from "../types.ts";
-import { ambientActor, scopeId } from "../types.ts";
+import { ambientActor, isSystemActor, scopeId } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import { swallowAs } from "../util/errors.ts";
 import { ownsWebThread } from "../directory/person.ts";
@@ -101,6 +101,7 @@ export async function conversationWriteAccess(
   h: AppHelpers,
   req: TurnRequest,
   actor: Principal,
+  replay = false,
   homeProjectRef?: string,
 ): Promise<WriteAccess> {
   const ref = req.conversation.channelRef;
@@ -110,8 +111,19 @@ export async function conversationWriteAccess(
     access = await projectAccess(deps, ref, actor);
   } else if (homeRef) {
     access = await homeChannelAccess(deps, h, req, homeRef, actor);
-  } else if (req.surface === "web" && req.conversation.kind !== "dm") {
-    if (!ref || !(await h.mayUseSharedScope(req.conversation.kind, ref, actor))) return NOT_A_MEMBER;
+  } else if (
+    req.conversation.kind !== "dm" &&
+    (req.surface === "web" || (replay && !isSystemActor(actor.id) && req.surfaceOrigin?.audience !== "external"))
+  ) {
+    if (!ref) return NOT_A_MEMBER;
+    const checkScope =
+      req.surface === "web" ||
+      req.conversation.kind === "group" ||
+      req.conversation.isPrivate === true ||
+      (req.conversation.kind === "channel" &&
+        (await deps.directory.channelPrivacy?.(ref).catch(() => undefined)) === true) ||
+      (await deps.directory.channelMembership(ref, actor.id)) === false;
+    if (checkScope && !(await h.mayUseSharedScope(req.conversation.kind, ref, actor))) return NOT_A_MEMBER;
   }
   if (!access.ok) return access;
   const claimed = conversationScope({ ...req.conversation, ...(homeRef ? { projectRef: homeRef } : {}) }, actor.id);

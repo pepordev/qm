@@ -39,7 +39,7 @@ import type {
 } from "../types.ts";
 import { parseScopeId, scopeId } from "../types.ts";
 import { type PublishAudienceKind } from "../resolution/publish-audience.ts";
-import type { BotPolicy } from "../surface-cache/channel-policy-store.ts";
+import type { TriggerBot } from "../surface-cache/channel-policy-store.ts";
 import type { SessionSyscalls } from "../sessions/session-syscalls.ts";
 import { evaluateCommandWithLayer } from "../policy/command-policy.ts";
 import { waitForClientResult, type RunSignalStore } from "../runs/run-signal-store.ts";
@@ -263,7 +263,7 @@ export interface ToolContext extends SurfaceToolDeps {
   history(q: string, limit?: number): Promise<string[]>;
   historyOpen(seq: number): Promise<string | null>;
   callMcpTool(name: string, args: Record<string, unknown>, approval?: string): Promise<string>;
-  lookupBrain(brain: string, tool: string, args: Record<string, unknown>): Promise<string>;
+  lookupBrain(brain: string, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
   mcpToolNeedsApproval(name: string, args: Record<string, unknown>): Promise<boolean>;
   awaitClientResult(
     callId: string,
@@ -435,7 +435,13 @@ export interface SurfaceSearchResult {
 }
 
 type SurfaceStandingOrderResult =
-  | { ok: true; orders: string; bots?: Record<string, BotPolicy>; ambientEnabled?: boolean }
+  | {
+      ok: true;
+      orders: string;
+      bots?: Record<string, TriggerBot>;
+      otherBots?: Array<{ id: string; name?: string }>;
+      ambientEnabled?: boolean;
+    }
   | { ok: false; message: string };
 
 export interface SurfaceToolDeps {
@@ -460,7 +466,7 @@ export interface SurfaceToolDeps {
   getStandingOrder(): Promise<SurfaceStandingOrderResult>;
   setStandingOrder(
     orders: string | undefined,
-    bots?: Record<string, BotPolicy>,
+    bots?: Record<string, boolean>,
     ambientEnabled?: boolean | null,
     expectedOrders?: string,
   ): Promise<SurfaceStandingOrderResult>;
@@ -1261,7 +1267,12 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       });
     },
 
-    async lookupBrain(brain: string, tool: string, args: Record<string, unknown>): Promise<string> {
+    async lookupBrain(
+      brain: string,
+      tool: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ): Promise<string> {
       if (!memory?.lookup || !deps.memoryScopeId || !deps.memoryAccess?.read.includes(deps.memoryScopeId))
         throw brainRefused("No brain is connected to this conversation.");
       return lookupText(
@@ -1270,7 +1281,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
           providerRef(brain, tool),
           args,
           turnAuthority(deps.createdBy, deps.memoryAccess, deps.personAuthority),
-          deps.audienceScopeId ? { audienceScopeId: deps.audienceScopeId } : {},
+          { ...(deps.audienceScopeId ? { audienceScopeId: deps.audienceScopeId } : {}), ...(signal ? { signal } : {}) },
         ),
       );
     },
