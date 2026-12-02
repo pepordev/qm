@@ -80,7 +80,7 @@ export function createAmbientHelpers(deps: AppDeps, app: App, h: AppHelpers) {
     const policy = await deps.channelPolicy?.get(container);
     const all = await deps.surfaceCache.readMessages(container, { surface, limit: 60, noFallback: true });
     const unclaimed = all.filter((m) => !m.self && !m.ambientClaimed);
-    const trigger = (m: CachedMessage): boolean => (m.bot || m.senderGated ? isTriggerBot(policy?.bots, m) : true);
+    const trigger = (m: CachedMessage): boolean => !m.bot || isTriggerBot(policy?.bots, m);
     const pending = unclaimed.filter((m) => !m.handled && trigger(m));
     const judging = scheduled || pending.length > 0;
     const watchReason = (policy?.orders ?? "").trim().length > 0 || Object.keys(policy?.bots ?? {}).length > 0;
