@@ -6,7 +6,7 @@ import { scopeId, type ScopeId } from "../types.ts";
 import { samePerson } from "../directory/person.ts";
 import { createKeyedQueue } from "../util/async.ts";
 
-const PROJECT_GROUP_PREFIX = "web-project-";
+export const PROJECT_GROUP_PREFIX = "web-project-";
 
 interface ProjectSlackChannel {
   channelId: string;
@@ -108,6 +108,9 @@ function validIconKeys(icon: Record<string, unknown>, key: string): boolean {
   return Object.keys(icon).every((k) => k === "kind" || k === key || k === "bg") && validIconBg(icon);
 }
 
+export const PROJECT_ICON_HINT =
+  'icon must be {kind:"emoji",value:<one emoji>}, {kind:"custom",name:<workspace custom emoji>}, {kind:"image",url:<https image URL>}, or null';
+
 export function validProjectIcon(value: unknown): value is ProjectIcon | null {
   if (value === null) return true;
   if (typeof value !== "object" || !value) return false;
@@ -146,6 +149,17 @@ function visible(project: Project): Project {
   };
 }
 
+function effectiveMemberIds(project: Pick<Project, "memberIds" | "channelMemberIds">): string[] {
+  return [...new Set([...project.memberIds, ...(project.channelMemberIds ?? [])])];
+}
+
+export function activeMemberIds(
+  project: Pick<Project, "ownerId" | "memberIds" | "channelMemberIds">,
+  isActiveMember: (principalId: string) => boolean = () => true,
+): string[] {
+  return isActiveMember(project.ownerId) ? effectiveMemberIds(project).filter(isActiveMember) : [];
+}
+
 export function createProjectStore(
   backing: DurableMap<Project>,
   opts: {
@@ -174,14 +188,6 @@ export function createProjectStore(
     return (await backing.all()).filter(
       (project) => project.orgId === configOrgId() && project.slackChannel && isActiveMember(project.ownerId),
     );
-  }
-
-  function effectiveMemberIds(project: Project): string[] {
-    return [...new Set([...project.memberIds, ...(project.channelMemberIds ?? [])])];
-  }
-
-  function activeMemberIds(project: Project): string[] {
-    return isActiveMember(project.ownerId) ? effectiveMemberIds(project).filter(isActiveMember) : [];
   }
 
   async function mutate(
@@ -429,13 +435,13 @@ export function createProjectStore(
       return new Map(
         projects
           .filter((p) => wanted.has(p.id) && p.orgId === configOrgId())
-          .map((p) => [projectGroupRef(p.id), activeMemberIds(p)]),
+          .map((p) => [projectGroupRef(p.id), activeMemberIds(p, isActiveMember)]),
       );
     },
     async members(groupRef) {
       const project = await projectForGroup(groupRef);
       if (!project) return undefined;
-      return activeMemberIds(project);
+      return activeMemberIds(project, isActiveMember);
     },
     async version(groupRef) {
       const project = await projectForGroup(groupRef);

@@ -60,6 +60,10 @@ export function isSystemActor(actorId: string | undefined): boolean {
   return !!actorId?.startsWith("system:");
 }
 
+export function actingScope(principalId: string): ScopeId | undefined {
+  return isSystemActor(principalId) ? (principalId.slice(scopeActor("" as ScopeId).length) as ScopeId) : undefined;
+}
+
 export function parseScopeId(id: ScopeId): { kind: ScopeKind | null; ref: string } {
   const sep = id.indexOf(":");
   if (sep < 0) return { kind: null, ref: "" };
@@ -182,6 +186,7 @@ export interface Session {
   surfaceBinding?: TurnSurfaceOrigin;
   runtime?: TurnRuntime;
   personaId?: string;
+  meetingId?: string;
   lastActivityAt?: number;
   hasEntries?: boolean;
   working?: boolean;
@@ -201,6 +206,7 @@ export interface Session {
 export interface Resolution {
   writableScopeId: ScopeId;
   readOnlyScopeIds: ScopeId[];
+  personaScopeId?: ScopeId;
   systemPrompt: string;
   egress: EgressPolicy;
   commandPolicy: CommandPolicy;
@@ -445,6 +451,7 @@ export interface TurnRequest {
   ephemeral?: boolean;
   fireAndForget?: boolean;
   skipMemory?: boolean;
+  replyOptional?: boolean;
   memoryNotebookOnly?: boolean;
   surfaceTools?: boolean;
   addressed?: boolean;
@@ -453,7 +460,7 @@ export interface TurnRequest {
   displayText?: string;
   turnWallClockMs?: number;
   timezone?: string;
-  approval?: { requestId: string; approved: boolean; scope?: ApprovalScope };
+  approval?: { requestId: string; approved: boolean; scope?: ApprovalScope; also?: string[] };
   declinePendingApprovals?: boolean;
   proactiveOpener?: boolean;
   spawned?: boolean;
@@ -474,6 +481,7 @@ export interface ActorAssertion {
 
 export interface PendingApproval {
   requestId: string;
+  sessionId?: string;
   command: string;
   reason: string;
   matched?: string;
@@ -509,6 +517,7 @@ export interface PendingApprovalRecord {
   grantModes?: ApprovalGrantModes;
   request?: TurnRequest;
   homeChannel?: string;
+  people?: string[];
   classifiedAttachments?: string[];
   allowedInputBy?: string;
   blocksInput?: boolean;

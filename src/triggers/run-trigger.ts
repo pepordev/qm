@@ -83,6 +83,7 @@ export interface TriggerOutcome {
   authzFailed: boolean;
   ownerLeft?: boolean;
   ran: boolean;
+  inFlight?: true;
   status?: TurnResult["status"];
   errorCode?: string;
   note?: string;
@@ -201,6 +202,11 @@ function homeRoster(
     roster?.map((m) => [m.principalId, ...(m.slackId ? [m.slackId] : [])]) ??
     (kind === "group" && isProjectGroupRef(ref) ? currentMembers?.map((m) => [m.id]) : undefined);
   return ids?.length ? ids : undefined;
+}
+
+export function ownerPersona(ownerScopeId: ScopeId): Pick<TriggerSpec, "personaId"> {
+  const { kind, ref } = parseScopeId(ownerScopeId);
+  return kind === "persona" ? { personaId: ref } : {};
 }
 
 export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<TriggerOutcome> {
@@ -391,6 +397,11 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       userNote = userFacingFailureClause(res);
     }
   });
+
+  if (!ran) {
+    const inFlight = !(await deps.idempotency.committed(spec.fireKey));
+    return { authzFailed: false, ran: false, ...(inFlight ? { inFlight: true as const } : {}) };
+  }
 
   const loggedNote = scriptVerdict && note ? `${scriptVerdict}; ${note}` : (scriptVerdict ?? note);
   const outcome: TriggerOutcome = {

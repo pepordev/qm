@@ -23,7 +23,9 @@ import { turnRoutes } from "./turns.ts";
 import { webTurnRoutes } from "./web-turns.ts";
 import { webEventRoutes } from "./web-events.ts";
 import { webMeRoutes } from "./web-me.ts";
+import { pushDeviceRoutes } from "./push-devices.ts";
 import { voiceRoutes } from "./voice.ts";
+import { meetingRoutes } from "./meetings.ts";
 import { credentialRoutes } from "./credentials.ts";
 import { brokerGitHttp, GIT_HTTP_BROKER_PREFIX } from "../git-http-broker.ts";
 import { keychainRoutes } from "./keychain.ts";
@@ -134,7 +136,9 @@ export const apiRoutes: ReadonlyArray<Route<ApiCtx>> = [
   ...webTurnRoutes,
   ...webEventRoutes,
   ...webMeRoutes,
+  ...pushDeviceRoutes,
   ...voiceRoutes,
+  ...meetingRoutes,
   ...runEventRoutes,
   ...credentialRoutes,
   ...keychainRoutes,

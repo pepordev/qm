@@ -1,7 +1,7 @@
 import { openSessionShare } from "./session-share";
 import { onCustomEmojiLoaded, openProjectIconPicker, projectIconTpl } from "./project-icon";
 import { html, nothing, render, type TemplateResult } from "lit";
-import { live } from "lit/directives/live.js";
+import { meetingOf, meetingsPageParts, meetingsReady, mountMeetingNote } from "./meeting-note";
 import { ref } from "lit/directives/ref.js";
 import { repeat } from "lit/directives/repeat.js";
 import {
@@ -89,10 +89,18 @@ import {
   type ChatBrowseStatus,
 } from "./session-list";
 import { tip } from "./tooltip";
-import { chatWithPersonaId, personaEditable, personaGlyph, personaName, personaSeeds, viewPersona } from "./personas";
+import {
+  chatWithPersonaId,
+  personaById,
+  personaEditable,
+  personaGlyph,
+  personaName,
+  personaSeeds,
+  viewPersona,
+} from "./personas";
 import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
 import { UNLISTED_SESSION_SURFACES } from "../../chassis/src/session-surfaces.ts";
-import { copyText, menuSelect, relTime, sheenLabel, workingWave } from "./ui";
+import { copyText, menuSelect, relTime, renameField, sheenLabel, workingWave } from "./ui";
 import { chatSurfaceMark } from "./surface-mark";
 import { icon } from "./icons";
 import { listPageTpl } from "./list-page";
@@ -130,6 +138,7 @@ import { liveTurnOf } from "./working-dot";
 import { fireAndForgetMark } from "./fire-and-forget";
 import { reportSessionSwitch } from "./browser-errors.ts";
 import { emptySelection, pruneSelection, selectionClick, type SessionSelection } from "./session-select";
+import { beginBotDrag, botDropHandlers, endBotDrag, SESSION_DRAG_TYPE } from "./bot-drop";
 
 export const sessionsState = {
   list: [] as CoreSession[],
@@ -375,7 +384,7 @@ export function renderList(): void {
   if (chatsPageShowing()) drawChatsPage();
   if (!appState.listEl) return;
   const visible = visibleSessions();
-  const active = visible.filter((s) => !s.archived);
+  const active = visible.filter((s) => !s.archived && !meetingOf(s));
   const archived = visible.filter((s) => s.archived);
   const { pinned, rest } = splitPinned(active);
   const shownThreads = new Set(visible.map((session) => session.threadRef));
@@ -385,6 +394,7 @@ export function renderList(): void {
     session,
   }));
   armMidnightRefresh();
+  if (meetingsPageShowing()) drawMeetingsPage();
   render(
     html`
       ${detachDropZone()}
@@ -505,10 +515,17 @@ function recentItem(item: RecentItem, shownThreads: ReadonlySet<string>): Templa
   const childrenId = `recent-${item.scopeId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const menuKey = projectMenuKey(item.scopeId);
   const menuOpen = sessionsState.openMenuId === menuKey;
+  const drop = personaId
+    ? botDropHandlers(personaId)
+    : botDropHandlers(null, (s) => s.scopeId === item.scopeId && Boolean(personaById(s.personaId)));
   return html`
     <section
       class="recent-project ${item.sessions.some(isActiveRow) ? "active" : ""}"
       aria-label=${`${name} ${personaId ? "bot" : "project"}`}
+      @dragenter=${drop.dragenter}
+      @dragover=${drop.dragover}
+      @dragleave=${drop.dragleave}
+      @drop=${drop.drop}
     >
       ${
         sessionsState.renamingId === menuKey
@@ -778,6 +795,52 @@ async function commitProjectRename(item: Extract<RecentItem, { kind: "project" }
   if (!project || !next || next === project.name) return;
   await renameProject(project, next);
   renderList();
+}
+
+let meetingsPageHost: HTMLElement | null = null;
+let showMeetingsPage: () => void = () => {};
+
+export function setMeetingsPageOpener(open: () => void): void {
+  showMeetingsPage = open;
+}
+
+function meetingsPageShowing(): boolean {
+  return Boolean(meetingsPageHost && appState.mainEl && meetingsPageHost.parentElement === appState.mainEl);
+}
+
+export async function renderMeetingsPage(): Promise<void> {
+  if (appState.currentView !== "meetings") return;
+  await meetingsReady();
+  drawMeetingsPage();
+  await refreshSessions({ silent: true });
+}
+
+export function drawMeetingsPage(): void {
+  if (appState.currentView !== "meetings" || !appState.mainEl) return;
+  mainConversation().state.host = null;
+  if (!meetingsPageHost || meetingsPageHost.parentElement !== appState.mainEl) {
+    meetingsPageHost = document.createElement("div");
+    meetingsPageHost.className = "pane chats-page meetings-page";
+    appState.mainEl.replaceChildren(meetingsPageHost);
+  }
+  const parts = meetingsPageParts({ open: openMeetingSession, showPage: showMeetingsPage, redraw: drawMeetingsPage });
+  const rows = parts.enabled
+    ? visibleSessions()
+        .filter((s) => !s.archived && meetingOf(s))
+        .map((s) => chatPageRow(s))
+    : [];
+  render(
+    listPageTpl({
+      title: "Meetings",
+      ...(parts.controls ? { controls: parts.controls } : {}),
+      ...(parts.notices.length ? { filters: html`<div class="meetings-notices">${parts.notices}</div>` } : {}),
+      rows,
+      empty: parts.enabled
+        ? "No meetings yet. Record one from the QM desktop app."
+        : "Meetings aren't turned on for you.",
+    }),
+    meetingsPageHost,
+  );
 }
 
 export async function renderChatsPage(): Promise<void> {
@@ -1329,15 +1392,19 @@ export function onSessionDragStart(e: DragEvent, s: CoreSession): void {
     e.preventDefault();
     return;
   }
-  e.dataTransfer?.setData("application/x-webui-session", s.id);
+  e.dataTransfer?.setData(SESSION_DRAG_TYPE, s.id);
   if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
   liftForDragSnapshot(e.currentTarget);
   draggingChildId = s.parentSessionId ? s.id : null;
   appState.listEl?.classList.toggle("detach-drop-target", Boolean(draggingChildId));
   if (!draggingChildId) beginSessionDrag(s);
+  const several = selection.ids.has(s.id) && selection.ids.size > 1;
+  if (draggingChildId) beginBotDrag([]);
+  else beginBotDrag(several ? sessionsState.list.filter((row) => selection.ids.has(row.id)) : [s]);
 }
 
 export function endSessionDrag(): void {
+  endBotDrag();
   draggingChildId = null;
   appState.listEl?.classList.remove("detach-drop-target");
   appState.listEl?.querySelector(".detach-drop-zone")?.classList.remove("over");
@@ -1499,28 +1566,15 @@ function renameRow(s: CoreSession): TemplateResult {
 }
 
 function renameInput(menuKey: string, ariaLabel: string, commit: () => Promise<void>): TemplateResult {
-  return html`
-    <input
-      class="session-rename-input"
-      aria-label=${ariaLabel}
-      .value=${live(renameDraft)}
-      @input=${(e: InputEvent) => {
-        renameDraft = (e.currentTarget as HTMLInputElement).value;
-      }}
-      @keydown=${(e: KeyboardEvent) => {
-        if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === "Enter") {
-          e.preventDefault();
-          void commit();
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          cancelRename(menuKey);
-        }
-      }}
-      @blur=${() => void commit()}
-      @click=${(e: Event) => e.stopPropagation()}
-    />
-  `;
+  return renameField({
+    label: ariaLabel,
+    value: renameDraft,
+    input: (value) => {
+      renameDraft = value;
+    },
+    commit: () => void commit(),
+    cancel: () => cancelRename(menuKey),
+  });
 }
 
 function toggleShowArchived(): void {
@@ -1880,6 +1934,10 @@ async function persistSessionPatch(id: string, patch: SessionPatch): Promise<voi
 }
 
 function queueSessionPatch(id: string, patch: SessionPatch): Promise<CoreSession> {
+  return queueSessionWrite(id, async () => (await updateSession(id, patch)).session, applyResolvedSession);
+}
+
+export function queueSessionWrite<T>(id: string, write: () => Promise<T>, settled: (result: T) => void): Promise<T> {
   sessionPatchEpoch++;
   const version = (sessionPatchVersions.get(id) ?? 0) + 1;
   const generation = sessionPatchGeneration;
@@ -1888,10 +1946,9 @@ function queueSessionPatch(id: string, patch: SessionPatch): Promise<CoreSession
   const request = prior
     .catch(() => undefined)
     .then(async () => {
-      const { session } = await updateSession(id, patch);
-      if (sessionPatchGeneration === generation && sessionPatchVersions.get(id) === version)
-        applyResolvedSession(session);
-      return session;
+      const result = await write();
+      if (sessionPatchGeneration === generation && sessionPatchVersions.get(id) === version) settled(result);
+      return result;
     });
   sessionPatchTails.set(
     id,
@@ -2243,6 +2300,14 @@ async function showSession(
   await openSessionInto(pane ?? mainConversation(), s, transcriptPrefetch, approvalsPrefetch, true);
 }
 
+export function openMeetingSession(id: string): void {
+  void refreshSessions({ silent: true });
+  void (async () => {
+    const session = sessionsState.list.find((s) => s.id === id) ?? (await fetchSessionRow({ id }));
+    if (session) await openSession(session);
+  })().catch((error: unknown) => reportHandledError("web:meeting_open", error));
+}
+
 export async function openSessionInto(
   conv: Conversation,
   s: CoreSession,
@@ -2261,6 +2326,18 @@ export async function openSessionInto(
   }
   if (s.id === conv.state.sessionId && !transcriptPrefetch) {
     conv.catchUp();
+    return true;
+  }
+  const meeting = s.meetingId && (await meetingsReady()) ? meetingOf(s) : null;
+  if (meeting) {
+    if (tracked) sessionsState.openingKey = null;
+    conv.mountMeeting(s, (host, inPane) =>
+      mountMeetingNote(host, sessionTitle(s), s.id, meeting, inPane, () => {
+        void refreshSessions({ silent: true });
+        showMeetingsPage();
+      }),
+    );
+    renderList();
     return true;
   }
   const started = Date.now();
