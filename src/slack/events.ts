@@ -26,6 +26,7 @@ import { swallowAs } from "../util/errors.ts";
 import type { Mirror } from "./mirror.ts";
 import type { TurnHandler } from "./turn-handler.ts";
 import { shouldMirrorMessage, isOwnSlackMessage, isOwnStatusEvent, isBotAuthored } from "./message-gating.ts";
+import { mentionsAny, writtenByAny } from "./message-gating.ts";
 
 interface EventArgs {
   event: unknown;
@@ -54,6 +55,8 @@ export function registerSlackEvents(
     deduper: ReturnType<typeof createDeduper>;
     externalParticipantsEnabled(): Promise<boolean>;
     allowActor?: (actor: ActorAssertion) => boolean;
+    personaId?: string;
+    siblings?(): BotIdentity[];
     denyResponder?: DenyResponder;
     webUiPublicUrl?: string;
     backfillHistory?: (client: unknown, channel: string) => Promise<unknown>;
@@ -107,7 +110,7 @@ export function registerSlackEvents(
     }
   };
   const { dispatch, handleReactionEvent, botHasStakeInThread } = handler;
-  const { mirrorMessageEvent, mirrorDeletionEvent } = mirror;
+  const { mirrorMessageEvent, mirrorDeletionEvent, present } = mirror;
   const { syncForUnseenGroup, forceDirectorySync } = directory;
   const eventIdentity = async (
     client: any,
@@ -321,11 +324,13 @@ export function registerSlackEvents(
         if (m.channel_type === "mpim" && m.channel) syncForUnseenGroup(client, m.channel);
         const threadReply = isThreadReply(m);
         const isMention = mentionsBot(m.text ?? "", ids.botUserId);
+        const others = deps.siblings?.() ?? [];
+        const notOurs = isMention || mentionsAny(others, m.text ?? "") || writtenByAny(others, m);
         const threadTs = m.thread_ts;
         const willDispatch = Boolean(
           !storeOnly &&
           threadReply &&
-          !isMention &&
+          !notOurs &&
           threadTs &&
           (await botHasStakeInThread(client, m.channel, threadTs, m.ts)),
         );
@@ -335,7 +340,7 @@ export function registerSlackEvents(
         });
         if (storeOnly) return;
         if (!threadReply) return;
-        if (isMention) return;
+        if (notOurs) return;
         if (!willDispatch) {
           console.error(
             `[slack-plugin] thread-follow skipped: no bot stake detected in thread ch=${m.channel} thread_ts=${m.thread_ts} ts=${m.ts}`,
@@ -382,6 +387,7 @@ export function registerSlackEvents(
     const e = parseLifecycleEvent(event);
     if (deduper.seen(dedupeKey({ event_id: parseEventId(body), channel: e.channel, ts: e.eventTs }))) return;
     if (e.user === ids.botUserId) {
+      if (e.channel) await present(client, e.channel).catch(swallowAs("slack: hold room on app join", undefined));
       if (e.channel && deps.backfillHistory) {
         const channel = e.channel;
         await (async () => {
@@ -391,7 +397,7 @@ export function registerSlackEvents(
           if (allowed) await deps.backfillHistory!(client, channel);
         })().catch(swallowAs("slack: backfill history on bot join", undefined));
       }
-      if (allowActor) {
+      if (allowActor || deps.personaId) {
         await forceDirectorySync(client);
         return;
       }
@@ -427,6 +433,7 @@ export function registerSlackEvents(
   app.event("member_left_channel", async ({ event, body, client }: EventArgs) => {
     const e = parseLifecycleEvent(event);
     if (deduper.seen(dedupeKey({ event_id: parseEventId(body), channel: e.channel, ts: e.eventTs }))) return;
+    if (e.channel && e.user) await present(client, e.channel, e.user);
     const principalId = e.user ? (await directory.classifyUserCached(client, e.user)).actor.externalId : undefined;
     await forceDirectorySync(client, e.channel, principalId);
   });
