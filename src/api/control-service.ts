@@ -326,7 +326,9 @@ async function applyWebhookEdit(
   patch: WebhookPatch,
   editor: ActingClaims,
 ): Promise<ControlOk<{ webhook: Webhook }> | ControlErr<"not_found" | "forbidden" | "bad_request">> {
-  if (!(await app.samePerson(webhook.owner, editor.actorId)) && !(await asOrgAdmin(app, editor)))
+  const scopeManaged =
+    actsAsScope(webhook.owner, webhook.ownerScopeId) && (await app.managesScope(editor.actorId, webhook.ownerScopeId));
+  if (!scopeManaged && !(await app.samePerson(webhook.owner, editor.actorId)) && !(await asOrgAdmin(app, editor)))
     return { ok: false, code: "forbidden", message: WEBHOOK_OWNER_ONLY };
   const updated = await app.updateWebhook(webhook.id, patch);
   return updated

@@ -54,8 +54,10 @@ import {
 } from "./model/pi-models.ts";
 
 import { resolveSwarmSettings, type SwarmSettings } from "./swarms/swarm-settings.ts";
+import { validateExtensions } from "./extensions/registry.ts";
 
 export interface Config extends SandboxSettings, DeploySettings {
+  extensionEnv?: NodeJS.ProcessEnv;
   suggestedActivitiesEnabled?: boolean;
   suggestedActivitiesContext?: string;
   swarmsEnabled?: boolean;
@@ -448,7 +450,12 @@ function vaultEnv(env: NodeJS.ProcessEnv): Pick<Config, "vault"> {
   };
 }
 
+export function extensionModulesSetting(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return env.QM_EXTENSIONS;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  validateExtensions(env);
   const s3Endpoint = env.AWS_ENDPOINT_URL_S3?.trim();
   if (s3Endpoint) {
     let endpoint: URL;
@@ -599,6 +606,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const privateNetworkAllowedOrigins = parsePrivateNetworkOrigins(env.PRIVATE_NETWORK_ALLOWED_ORIGINS);
   const memoryProviderConfig = parseMemoryProviderConfig(env.MEMORY_PROVIDER_CONFIG, env);
   return {
+    extensionEnv: env,
     suggestedActivitiesEnabled: boolEnvStrict("SUGGESTED_ACTIVITIES_ENABLED", env.SUGGESTED_ACTIVITIES_ENABLED) ?? true,
     ...(env.SUGGESTED_ACTIVITIES_CONTEXT
       ? { suggestedActivitiesContext: env.SUGGESTED_ACTIVITIES_CONTEXT.slice(0, 8000) }

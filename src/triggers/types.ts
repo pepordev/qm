@@ -7,6 +7,7 @@ export interface TriggerBase {
   owner: string;
   createdBy: string;
   botActor?: boolean;
+  requestedBy?: string;
   destination?: Destination;
   enabled: boolean;
   createdAt: number;

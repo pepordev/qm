@@ -1,3 +1,4 @@
+import { extensionDeliveryVisible } from "../extensions/registry.ts";
 import type {
   DeliveryProvenance,
   Destination,
@@ -283,6 +284,8 @@ export async function destinationVisible(
 ): Promise<boolean> {
   const actorScope = actingScope(actorId);
   if (actorScope) {
+    const extended = await extensionDeliveryVisible({ deps, actorId, actorScope, destination });
+    if (extended !== undefined) return extended;
     const parsed = parseScopeId(actorScope);
     if (destination.type === "principal") {
       if (parsed.kind !== "channel" && parsed.kind !== "group") return false;

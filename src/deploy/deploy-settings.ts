@@ -1,11 +1,21 @@
+import { deployProviderExtension } from "../extensions/registry.ts";
 import { githubRepoUrl, isGitBranchName } from "../../cli/src/render-source.ts";
 import { porterLocatorPresent, porterApiBaseUrl } from "../sandbox/sandbox-settings.ts";
 import { numEnvStrict, optNum } from "../util/env.ts";
 import { commitShaSchema } from "../util/ids.ts";
 import { isDnsName } from "../../plugins/chassis/src/dns-label.ts";
 
+export type BuiltinDeployProviderName = "docker" | "aws" | "fly" | "porter" | "e2b" | "render";
+
+export interface ExtensionDeployProviders {
+  builtin?: never;
+}
+
+export type DeployProviderName =
+  BuiltinDeployProviderName | Exclude<Extract<keyof ExtensionDeployProviders, string>, "builtin">;
+
 export interface DeploySettings {
-  deployProvider: "docker" | "aws" | "fly" | "porter" | "e2b" | "render";
+  deployProvider: DeployProviderName;
   deployAppsDomain?: string;
   deployAppsSessionSecret?: string;
   deployAppsLoginUrl?: string;
@@ -294,7 +304,10 @@ export function deploySettings(env: NodeJS.ProcessEnv, publicUrl: string | undef
   if (env.DEPLOY_PROVIDER === "render" && !env.RENDER_WORKSPACE_ID?.trim())
     throw new Error("Render providers require RENDER_WORKSPACE_ID");
   const deployProvider = env.DEPLOY_PROVIDER ?? "docker";
+  const extension = deployProviderExtension(deployProvider);
+  extension?.validate?.(env);
   if (
+    !extension &&
     deployProvider !== "aws" &&
     deployProvider !== "docker" &&
     deployProvider !== "fly" &&
@@ -307,7 +320,7 @@ export function deploySettings(env: NodeJS.ProcessEnv, publicUrl: string | undef
     );
   }
   return {
-    deployProvider,
+    deployProvider: deployProvider as DeployProviderName,
     ...deployAppsEnv(env, publicUrl),
     renderDeploy: renderDeployEnv(env),
     porterDeploy: porterDeployEnv(env),

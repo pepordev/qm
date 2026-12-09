@@ -26,6 +26,7 @@ import { focusDialogCancel, restoreDialogFocus, trapDialogFocus } from "./dialog
 import { loadScopeLabels, personalScopeOf, rememberScopeLabels, scopePersonLabel } from "./scope-labels";
 
 export interface CronView {
+  requestedBy?: string;
   id: string;
   ownerScopeId: string;
   owner: string;
@@ -186,6 +187,7 @@ function cronScopeLabel(c: CronView): string {
   if (kind === "channel") return c.scopeName ? `#${c.scopeName}` : "a Slack channel";
   if (kind === "org") return "org-wide";
   if (kind === "group") return "group";
+  if (kind === "persona") return c.scopeName ? `${c.scopeName} (bot)` : "a bot";
   const ownerScope = personalScopeOf(c.owner);
   return ownerScope ? scopePersonLabel(ownerScope) : "a shared space";
 }
@@ -526,6 +528,7 @@ function openCron(c: CronView, opts: { push?: boolean; refreshRuns?: boolean } =
         <div class="cron-details">
           ${scopeChip(c.ownerScopeId, c.scopeName ?? null)}
           ${mine || !personalScopeOf(c.owner) ? nothing : html`<span>Owner ${scopePersonLabel(personalScopeOf(c.owner)!)}</span>`}
+          ${personalScopeOf(c.requestedBy) ? html`<span>Requested by ${scopePersonLabel(personalScopeOf(c.requestedBy)!)}</span>` : nothing}
           <span>Created ${new Date(c.createdAt).toLocaleDateString()}</span>
           <span class="cron-id">${c.id}</span>
         </div>
@@ -539,6 +542,7 @@ function openCron(c: CronView, opts: { push?: boolean; refreshRuns?: boolean } =
   const refs = [
     ...(!mine ? [personalScopeOf(c.owner)] : []),
     personalScopeOf(c.sharedBy),
+    personalScopeOf(c.requestedBy),
     ...(c.destination?.type === "principal" ? [personalScopeOf(c.destination.target)] : []),
     ...(c.copies ?? []).map((copy) => personalScopeOf(copy.owner)),
   ].filter((scope): scope is string => scope !== null);

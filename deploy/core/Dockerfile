@@ -38,6 +38,11 @@ RUN npm ci --omit=dev --ignore-scripts && npm run audit:prod \
 
 COPY --from=connector-sdk-build /app/.generated/connector-sdk ./.generated/connector-sdk
 COPY src ./src
+# Extension modules installed under src/ext (see src/extensions/registry.ts) carry their own dependencies.
+RUN if [ -f src/ext/package-lock.json ]; then \
+    npm ci --prefix src/ext --omit=dev --ignore-scripts --no-audit --no-fund \
+    && rm -rf /root/.npm /tmp/node-compile-cache; \
+  fi
 COPY db ./db
 COPY cli/src/canonical-json.ts cli/src/credential-paths.ts cli/src/frontmatter.ts cli/src/render-job-command.ts cli/src/render-source.ts cli/src/scope-storage-key.ts cli/src/tool-descriptor.ts cli/src/web-release.ts ./cli/src/
 COPY cli/templates/slack-manifest.json ./cli/templates/slack-manifest.json

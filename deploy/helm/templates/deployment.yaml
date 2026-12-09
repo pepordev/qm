@@ -43,7 +43,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "qm.serviceAccountName" $root }}
+      {{- $hook := dict "root" $root "name" $name "svc" $svc }}
+      serviceAccountName: {{ include "qm.extensions.serviceAccountName" $hook | default (include "qm.serviceAccountName" $root) }}
       {{- if eq $name "core" }}
       {{- $drainMs := "" }}
       {{- range list ($root.Values.env | default dict) ($svc.env | default dict) }}
@@ -131,6 +132,7 @@ spec:
           {{- else }}
           {{- $_ := set $wired "CORE_API_URL" (printf "http://%s-core.%s.svc.cluster.local:%v" (include "qm.fullname" $root) $root.Release.Namespace $root.Values.services.core.port) }}
           {{- end }}
+          {{- $_ := include "qm.extensions.wired" (dict "root" $root "name" $name "svc" $svc "wired" $wired) }}
           {{- $env := mergeOverwrite (deepCopy $wired) (deepCopy ($root.Values.env | default dict)) (deepCopy ($svc.env | default dict)) }}
           {{- if eq $name "egress-proxy" }}
           {{- if ne (int $svc.port) 48080 }}
