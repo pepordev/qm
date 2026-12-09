@@ -74,6 +74,7 @@ export interface PersonaService {
   get(id: string): Promise<Persona | null>;
   list(principalId: string, onlyScopes?: readonly ScopeId[]): Promise<PersonaResult<PersonaView[]>>;
   summaries(tenant: Tenant, principalId: string, contextScope?: ScopeId): Promise<PersonaSummary[]>;
+  summariesIn(tenant: Tenant): Promise<PersonaSummary[]>;
   detail(principalId: string, id: string, onlyScopes?: readonly ScopeId[]): Promise<PersonaResult<PersonaDetail>>;
   validateAccess(access: unknown): { ok: true; entries: PersonaAccessEntry[] } | { ok: false; message: string };
   validateCreate(
@@ -338,6 +339,7 @@ export function createPersonaService(deps: {
       if (ownId && !held.has(ownId) && (await store.get(ownId))) held.set(ownId, "read");
       return held;
     },
+    summariesIn: (tenant) => store.summariesIn(tenant),
     async list(principalId, onlyScopes) {
       return { status: "ok", value: await listVisible(principalId, onlyScopes) };
     },

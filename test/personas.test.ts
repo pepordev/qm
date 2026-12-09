@@ -77,6 +77,10 @@ test("the creator owns the personas they make and others cannot see them", async
   );
   assert.deepEqual(ok(await personas.list(BOB)), []);
   assert.equal((await personas.detail(BOB, ada.id)).status, "not_found");
+  assert.deepEqual(
+    (await personas.summariesIn(testTenant)).map((p) => p.name),
+    ["Ada"],
+  );
 });
 
 test("readers chat, writers edit, only owners share, and the last owner cannot be removed", async () => {
