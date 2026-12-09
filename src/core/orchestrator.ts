@@ -290,7 +290,7 @@ import {
   registerConnectorCredentials,
   registerKeychainCredentials,
   registerServiceCredentials,
-  unavailableMappedSecret,
+  unavailableSecrets,
 } from "./orchestrator/credential-catalog.ts";
 import { createSurfaceToolDeps, resolveRunPosts, type SpineState } from "../surfaces/surface-tools.ts";
 import { createAttachStaging } from "./orchestrator/attach-tool.ts";
@@ -553,12 +553,10 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const external = surfaceOrigin?.audience === "external";
       if (external && input.swarm) return { status: "refused", reason: "External Slack cannot delegate to a swarm." };
       const externalServices = new Set(external ? surfaceOrigin.access.serviceCredentials : []);
-      const mappedSecrets = input.credentialEnv ? new Set(Object.values(input.credentialEnv)) : undefined;
-      const serviceAllowed = (slug: string): boolean =>
-        (!mappedSecrets || mappedSecrets.has(slug)) &&
-        (!external ||
-          (externalServices.has(slug) &&
-            (deps.externalSlackPolicies?.[surfaceOrigin.author.account]?.serviceCredentials.includes(slug) ?? false)));
+      const externalAllowed = (slug: string): boolean =>
+        !external ||
+        (externalServices.has(slug) &&
+          (deps.externalSlackPolicies?.[surfaceOrigin.author.account]?.serviceCredentials.includes(slug) ?? false));
       if (
         !deps.swarms &&
         (input.swarm || input.surface === "swarm" || input.conversation.threadRef.startsWith("swarm:"))
@@ -1204,6 +1202,9 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         serviceCredRecords,
         grantedCredSlugs,
         appConnections,
+        secretEnv,
+        secretsOnly,
+        serviceAllowed,
       } = await loadServiceCredentialGrants({
         tenant,
         deps,
@@ -1211,12 +1212,13 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         scopeId,
         resolution,
         strictReadOnly,
-        serviceAllowed,
+        jobEnv: input.credentialEnv,
+        externalAllowed,
       });
-      const unavailableSecret = input.credentialEnv
-        ? unavailableMappedSecret(input.credentialEnv, serviceCredRecords, grantedCredSlugs, internalAudience)
-        : undefined;
-      if (unavailableSecret) throw new NonRetryableTurnError(unavailableSecret);
+      const missingSecrets = unavailableSecrets(secretEnv, serviceCredRecords, grantedCredSlugs, internalAudience);
+      if (missingSecrets.length && secretsOnly) throw new NonRetryableTurnError(missingSecrets.join(" "));
+      if (missingSecrets.length)
+        turnContextBlocks["Missing secrets"] = `## Missing secrets\n${missingSecrets.join("\n")}`;
       const visibleSkillsForTurn = createSkillScreen({
         deps,
         input,
@@ -1445,6 +1447,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         audit,
         scopeKeychainGrants,
         serviceAllowed,
+        secretEnv,
+        secretsOnly,
         aclGrantedServiceCredSlugs,
         grantedServiceCredSlugs,
         orgWideAudience,

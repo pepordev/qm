@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Destination } from "../types.ts";
+import type { Destination, SecretEnv } from "../types.ts";
 import type { Cron, CronFireLogEntry, CronSchedule, CronScript, Webhook } from "../triggers/types.ts";
 import { cronScriptFrom, scriptTrialRefusal } from "../cron/script.ts";
 import { selfReadAudience } from "../auth/self-read-audience.ts";
@@ -76,7 +76,7 @@ export interface CronCreateRequest {
   unfurlLinks?: boolean;
   session?: boolean;
   script?: CronScript;
-  env?: Record<string, string>;
+  env?: SecretEnv;
   persona?: string | null;
 }
 
@@ -111,6 +111,7 @@ export interface WebhookCreateRequest {
   action: string;
   verification: Webhook["verification"];
   filters?: Webhook["filters"];
+  env?: Webhook["env"];
   destinationKey?: string;
   persona?: string | null;
 }
@@ -139,7 +140,7 @@ export interface CronPatchRequest {
   unfurlLinks?: boolean;
   session?: boolean;
   script?: CronScript | null;
-  env?: Record<string, string> | null;
+  env?: SecretEnv | null;
 }
 
 export interface CronRunsRequest {
@@ -311,8 +312,8 @@ const WEBHOOK_OWNER_ONLY =
   "only the webhook's owner can edit it — its fires run as them. Create your own webhook to run a different task as yourself.";
 
 function validateWebhookPatch(patch: WebhookPatch): ControlErr<"bad_request"> | null {
-  if (patch.action === undefined && patch.title === undefined && patch.filters === undefined)
-    return { ok: false, code: "bad_request", message: "expected a new task, title and/or filters" };
+  if (patch.action === undefined && patch.title === undefined && patch.filters === undefined && patch.env === undefined)
+    return { ok: false, code: "bad_request", message: "expected a new task, title, filters and/or env" };
   if (patch.action !== undefined && !patch.action.trim())
     return { ok: false, code: "bad_request", message: "task cannot be empty" };
   if (patch.title !== undefined && !patch.title.trim())
@@ -332,7 +333,8 @@ async function applyWebhookEdit(
     actsAsScope(webhook.owner, webhook.ownerScopeId) && (await app.managesScope(editor.actorId, webhook.ownerScopeId));
   if (!scopeManaged && !(await app.samePerson(webhook.owner, editor.actorId)) && !(await asOrgAdmin(app, editor)))
     return { ok: false, code: "forbidden", message: WEBHOOK_OWNER_ONLY };
-  const updated = await app.updateWebhook(webhook.id, patch);
+  const updated = await app.updateWebhook(webhook.id, patch).catch((e: unknown) => errMessage(e));
+  if (typeof updated === "string") return { ok: false, code: "bad_request", message: updated };
   return updated
     ? { ok: true, webhook: updated }
     : { ok: false, code: "not_found", message: `no webhook ${webhook.id}` };
@@ -901,6 +903,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
         createdBy: capability.actorId,
         ownerScopeId: home ?? capability.scopeId,
         ...(req.filters?.length ? { filters: req.filters } : {}),
+        ...(req.env ? { env: req.env } : {}),
         ...(resolved.destination ? { destination: resolved.destination } : {}),
       };
       try {

@@ -6,6 +6,8 @@ import { CRON_FIRE_NOTE_MAX_CHARS } from "../../api/control-service.ts";
 import { utcMinute } from "../../util/time.ts";
 import { text, type ToolKit } from "./kit.ts";
 import { listOrder, pageOf, previewText, previewTrims } from "./listing.ts";
+import { fmtSecretEnv, secretEnvParam } from "./secret-env.ts";
+import type { SecretEnv } from "../../types.ts";
 
 function fmtCronSchedule(c: {
   schedule: { cron?: string; timezone?: string; everyMs?: number; firstFireAt?: number };
@@ -30,7 +32,7 @@ interface CronLike {
   destination?: { type: string; target: string };
   lastFireNote?: { text: string; at: number; by?: string };
   script?: { command: string };
-  env?: Record<string, string>;
+  env?: SecretEnv;
   botActor?: boolean;
   loopId?: string;
   sharedFrom?: string;
@@ -65,12 +67,7 @@ function fmtCronLine(c: CronLike, preview = false): string {
       : "";
   const runtime = c.runtime ? `\n    runtime: ${formatCronRuntime(c.runtime)}` : "";
   const script = c.script && !preview ? `\n    script: ${c.script.command}` : "";
-  const env =
-    c.env && !preview
-      ? `\n    secrets: ${Object.entries(c.env)
-          .map(([key, slug]) => `${key}=${slug}`)
-          .join(", ")}`
-      : "";
+  const env = c.env && !preview ? `\n    secrets: ${fmtSecretEnv(c.env)}` : "";
   const authority =
     !preview && c.botActor
       ? `\n    bot-made: bot work made or edited this ${c.loopId ? "loop" : "cron"}, so it carries no person's authority; its owner can recreate it to run it as themselves`
@@ -236,12 +233,7 @@ export function cronTools(kit: ToolKit) {
           { description: "create/patch: the task cron's script (patch replaces; null removes)." },
         ),
       ),
-      env: Type.Optional(
-        Type.Union([Type.Null(), Type.Record(Type.String(), Type.String())], {
-          description:
-            'create/patch: org secrets this cron gets, as {"ENV_VAR": "secret-slug"} (patch replaces; null removes). Its runs can then use only these org credentials, each named as a handle like any other.',
-        }),
-      ),
+      env: secretEnvParam("cron"),
       persona: Type.Optional(
         Type.Union([Type.Null(), Type.String()], {
           description:

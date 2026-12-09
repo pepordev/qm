@@ -6,6 +6,8 @@ import type { SessionOrigin } from "./sessions/session-store.ts";
 import type { Icon } from "./util/icon.ts";
 import { knownUserId, personUserId, userPerson } from "./directory/person-refs.ts";
 
+export type SecretEnv = Record<string, string | null>;
+
 export type PrincipalType = "internal" | "guest";
 
 export const PRINCIPAL_TYPES = ["internal", "guest"] as const satisfies readonly PrincipalType[];
@@ -199,7 +201,7 @@ export interface SpawnMeta {
   isolation?: ChildIsolation;
   persistent?: boolean;
   retired?: boolean;
-  credentialEnv?: Record<string, string>;
+  credentialEnv?: SecretEnv;
 }
 
 export interface Session {
@@ -486,7 +488,7 @@ export interface TurnRequest {
   gatewayContext?: GatewayContext;
   cronScript?: import("./triggers/types.ts").CronScript;
   cronScriptTrial?: boolean;
-  credentialEnv?: Record<string, string>;
+  credentialEnv?: SecretEnv;
   infrequentCron?: boolean;
   modelAccount?: "company";
   personaId?: string;

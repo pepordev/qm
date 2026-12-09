@@ -7,6 +7,7 @@ import { listBackLink } from "./list-page";
 import { openProjectIconPicker } from "./project-icon";
 import { icon } from "./icons";
 import { contextModelSection, loadContextModel, resetContextModel } from "./context-model";
+import { contextSecretsSection } from "./context-secrets";
 import { loadPersonaSlack, personaSlackSection, resetPersonaSlack } from "./persona-slack";
 import { sendToNewChat } from "./bot-chat";
 import { BOT_BG_COLORS, botAvatarTpl, botTintStyle } from "./bot-presence";
@@ -666,6 +667,7 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
           <div class="bot-manage-col">${channelsSection(persona)} ${accessSection(persona)}</div>
           <div class="bot-manage-col">
             ${editable ? contextModelSection(`persona:${persona.id}`) : nothing}
+            ${contextSecretsSection(`persona:${persona.id}`, draw)}
             ${canManageSlack ? personaSlackSection(persona.id, draw, (done, warning) => md().iconNotice(done, persona, warning)) : nothing}
             ${skillsSection(persona)} ${cronsSection(persona)} ${credentialsSection(persona, reload)}
           </div>

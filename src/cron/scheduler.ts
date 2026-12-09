@@ -343,7 +343,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           ...(cron.title ? { title: cron.title } : {}),
           ...(personaId ? { personaId } : {}),
           ...(cron.script ? { cronScript: cron.script } : {}),
-          ...(cron.env ? { credentialEnv: cron.env } : {}),
+          credentialEnv: cron.env ?? {},
           ...(notebookOnly ? { memoryNotebookOnly: true } : {}),
           ...(managedByQm ? { modelAccount: "company" as const } : {}),
           onClaimed: async () => {
@@ -686,7 +686,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           surface: "cron",
           cronScript: script,
           cronScriptTrial: true,
-          ...(cron.env ? { credentialEnv: cron.env } : {}),
+          credentialEnv: cron.env ?? {},
         },
       );
       return result ?? { status: "refused", reason: outcome.note ?? "it did not run" };

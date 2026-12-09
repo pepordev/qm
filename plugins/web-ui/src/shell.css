@@ -6348,6 +6348,14 @@ a.file-card:hover {
   font: inherit;
   font-size: var(--font-13);
 }
+.context-secrets-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.context-secrets-actions {
+  margin-top: 4px;
+}
 .project-member-results {
   margin-top: 4px;
   border: 1px solid var(--border);

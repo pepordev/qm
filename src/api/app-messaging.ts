@@ -35,7 +35,7 @@ import { linkedChanges, notifyLinkedCronPause, withSharing } from "./app-cron-sh
 import { validateUserSchedule } from "../cron/schedule.ts";
 import { editableIn, SLACK, threadTargetIn } from "../surfaces/registry.ts";
 import { trialBeforeSave } from "../cron/script.ts";
-import { cronEnvProblem } from "../cron/env.ts";
+import { secretEnvProblem } from "../credentials/secret-env.ts";
 
 import type { App, AppDeps, CronEditor, ReachNowResult } from "./app-types.ts";
 import { CONTEXT_REQUEST_EXPIRY_MS } from "./app-types.ts";
@@ -226,7 +226,7 @@ export function createMessagingMethods(
       const input = shapeTrigger("cron", proposed);
       await validateRuntime(input);
       validateUserSchedule(input.schedule);
-      const envProblem = await cronEnvProblem(deps.serviceCreds, input.env);
+      const envProblem = await secretEnvProblem(deps.serviceCreds, input.env);
       if (envProblem) throw new Error(envProblem);
       await trialBeforeSave(input.script, input.schedule, trial);
       const cron = await deps.crons.create(input);
@@ -279,7 +279,7 @@ export function createMessagingMethods(
           message: patch.message === undefined ? before.message : (patch.message ?? undefined),
         });
       if (patch.schedule) validateUserSchedule(patch.schedule);
-      const envProblem = await cronEnvProblem(deps.serviceCreds, patch.env);
+      const envProblem = await secretEnvProblem(deps.serviceCreds, patch.env);
       if (envProblem) throw new Error(envProblem);
       await trialBeforeSave(patch.script, patch.schedule, trial);
       const linked = linkedChanges(before, patch);
@@ -320,7 +320,10 @@ export function createMessagingMethods(
       return deps.crons.get(id);
     },
     async createWebhook(proposed) {
-      const webhook = await deps.webhooks.create(shapeTrigger("webhook", proposed));
+      const input = shapeTrigger("webhook", proposed);
+      const envProblem = await secretEnvProblem(deps.serviceCreds, input.env);
+      if (envProblem) throw new Error(envProblem);
+      const webhook = await deps.webhooks.create(input);
       h.recordAudit({
         at: Date.now(),
         principalId: webhook.createdBy,
@@ -350,7 +353,9 @@ export function createMessagingMethods(
     setWebhookEnabled(id, enabled) {
       return deps.webhooks.setEnabled(id, enabled);
     },
-    updateWebhook(id, patch) {
+    async updateWebhook(id, patch) {
+      const envProblem = await secretEnvProblem(deps.serviceCreds, patch.env);
+      if (envProblem) throw new Error(envProblem);
       return deps.webhooks.update(id, patch);
     },
     pendingDeliveries(type, claimMs) {

@@ -46,7 +46,7 @@ export interface CronView {
   sharedFrom?: string;
   sharedBy?: string;
   forkedAt?: number;
-  env?: Record<string, string>;
+  env?: Record<string, string | null>;
   copies?: Array<{ id: string; owner: string; status: "on" | "paused" | "edited"; deliversTo?: string }>;
 }
 
@@ -523,9 +523,14 @@ function openCron(c: CronView, opts: { push?: boolean; refreshRuns?: boolean } =
                 html`<div class="cron-card cron-when">
                   <div>
                     ${Object.entries(c.env).map(
-                      ([key, slug]) => html`<div class="cron-when-main"><code>${key}</code> ← ${slug}</div>`,
+                      ([key, slug]) =>
+                        html`<div class="cron-when-main">
+                          <code>${key}</code> ← ${slug ?? "dropped from the project"}
+                        </div>`,
                     )}
-                    <div class="cron-when-sub">Its runs get only these organization credentials.</div>
+                    <div class="cron-when-sub">
+                      On top of its project's secrets. Its runs get no other organization credential.
+                    </div>
                   </div>
                 </div>`,
               )

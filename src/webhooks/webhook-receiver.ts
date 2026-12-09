@@ -129,6 +129,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
           surface: "webhook",
           sourceId: wh.id,
           redrivesHandOff: true,
+          credentialEnv: wh.env ?? {},
           ...ownerPersona(wh.ownerScopeId),
           ...(wh.title ? { title: wh.title } : {}),
           ...(destination ? { destination } : {}),

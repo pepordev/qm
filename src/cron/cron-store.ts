@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Destination } from "../types.ts";
+import type { Destination, SecretEnv } from "../types.ts";
 import type { Cron, CronFireLogEntry, CronFireNote, CronSchedule, CronScript } from "../triggers/types.ts";
 import type { DurableMap } from "../persistence/durable-map.ts";
 import {
@@ -33,7 +33,7 @@ export interface CreateCronInput extends CreateTriggerInput {
   loopId?: string;
   sessionRef?: string;
   script?: CronScript;
-  env?: Record<string, string>;
+  env?: SecretEnv;
   sharedFrom?: string;
 }
 
@@ -49,7 +49,7 @@ export interface CronPatch {
   owner?: string;
   sessionRef?: string | null;
   script?: CronScript | null;
-  env?: Record<string, string> | null;
+  env?: SecretEnv | null;
   forkedAt?: number;
   sharedFrom?: null;
 }

@@ -19,6 +19,7 @@ export interface CreateWebhookInput extends CreateTriggerInput {
   action: string;
   verification: Webhook["verification"];
   filters?: Webhook["filters"];
+  env?: Webhook["env"];
 }
 
 export function invalidWebhookFilters(filters: Webhook["filters"]): boolean {
@@ -31,6 +32,7 @@ export interface WebhookPatch {
   title?: string;
   action?: string;
   filters?: NonNullable<Webhook["filters"]>;
+  env?: Webhook["env"] | null;
 }
 
 export interface WebhookEvent {
@@ -130,6 +132,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         contentPart(filters),
         contentPart(input.destination),
         ...(title ? [contentPart(title)] : []),
+        ...(input.env ? [contentPart(input.env)] : []),
       ]);
       const webhook = await createDeduped(backing, contentId, (id) => ({
         ...buildTriggerBase(input, id, Date.now()),
@@ -137,6 +140,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         action: input.action,
         verification: input.verification,
         ...(filters ? { filters } : {}),
+        ...(input.env ? { env: input.env } : {}),
       }));
       if (webhook.enabled) return webhook;
       await setTriggerEnabled(backing, webhook.id, true);
@@ -153,6 +157,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         ...(patch.title !== undefined ? { title: normalizeTitle(patch.title) } : {}),
         ...(patch.action !== undefined ? { action: patch.action } : {}),
         ...(patch.filters !== undefined ? { filters: patch.filters.length ? patch.filters : undefined } : {}),
+        ...(patch.env !== undefined ? { env: patch.env ?? undefined } : {}),
       });
     },
     async recordFire(id, info) {

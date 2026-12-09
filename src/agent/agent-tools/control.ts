@@ -9,6 +9,7 @@ import { WEBHOOK_SCHEMES } from "../../webhooks/verifiers.ts";
 import { NeedsApproval } from "../../tools/primitives.ts";
 import { text, type ToolKit } from "./kit.ts";
 import { listOrder, pageOf, previewText } from "./listing.ts";
+import { fmtSecretEnv, secretEnvParam } from "./secret-env.ts";
 
 const WEBHOOK_ACTION_PREVIEW_CHARS = 2000;
 
@@ -22,7 +23,7 @@ export function controlPlaneTools(kit: ToolKit) {
       'create: always set `title`, a distinctive 2-5 word label for what the webhook is FOR (e.g. "GitHub PR review"), never the command or a generic word; `task` (what to do per event; the payload is appended), `verification`, optional `filters` and `destinationKey` (same delivery menu as crons). ' +
       "For hmac-sha256 and token (senders that cannot sign) generate a strong random secret; for every other scheme the user supplies the sender's signing secret. " +
       "The result shows the public `url` and `secret` once; relay both verbatim to the user, who must configure the sender before it fires.\n" +
-      "list: 25 per page, secrets elided. update: replace one's title, task and/or filters (same URL and secret; `filters: []` removes them). disable: pause one.",
+      "list: 25 per page, secrets elided. update: replace one's title, task, filters and/or env (same URL and secret; `filters: []` removes them). disable: pause one.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("create"),
@@ -61,6 +62,7 @@ export function controlPlaneTools(kit: ToolKit) {
       destinationKey: Type.Optional(
         Type.String({ description: 'create: a key from the "Where scheduled tasks post" menu.' }),
       ),
+      env: secretEnvParam("webhook"),
       persona: Type.Optional(
         Type.Union([Type.Null(), Type.String()], {
           description: "create: persona (name, id or persona:<id>) that owns it.",
@@ -91,6 +93,7 @@ export function controlPlaneTools(kit: ToolKit) {
               action: params.task,
               verification: params.verification,
               ...(params.filters?.length ? { filters: params.filters } : {}),
+              ...(params.env ? { env: params.env } : {}),
               ...(params.destinationKey !== undefined ? { destinationKey: params.destinationKey } : {}),
               ...(params.persona !== undefined ? { persona: params.persona } : {}),
             })
@@ -124,7 +127,7 @@ export function controlPlaneTools(kit: ToolKit) {
           const { page, offset, note } = pageOf([...r].sort(listOrder), params);
           const lines = page.map(
             (w) =>
-              `- ${w.id}${w.title ? ` "${w.title}"` : ""} (${w.verification.scheme}${w.enabled ? "" : ", paused"}): ${previewText(w.action, WEBHOOK_ACTION_PREVIEW_CHARS)}`,
+              `- ${w.id}${w.title ? ` "${w.title}"` : ""} (${w.verification.scheme}${w.enabled ? "" : ", paused"}${w.env ? `, secrets: ${fmtSecretEnv(w.env)}` : ""}): ${previewText(w.action, WEBHOOK_ACTION_PREVIEW_CHARS)}`,
           );
           return recordResult(
             callId,
@@ -153,13 +156,14 @@ export function controlPlaneTools(kit: ToolKit) {
             return recordResult(
               callId,
               { tool: "webhook", error: "id required" },
-              text("[error] webhook update requires `id` and a new `title`, `task` and/or `filters`."),
+              text("[error] webhook update requires `id` and a new `title`, `task`, `filters` and/or `env`."),
               true,
             );
           const r = await tc.webhookUpdate(id, {
             ...(params.title !== undefined ? { title: params.title } : {}),
             ...(params.task !== undefined ? { action: params.task } : {}),
             ...(params.filters !== undefined ? { filters: params.filters } : {}),
+            ...(params.env !== undefined ? { env: params.env } : {}),
           });
           if (isUnavailable(r)) return unavailable(callId, "webhook");
           if (!r.ok)

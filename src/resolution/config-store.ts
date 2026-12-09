@@ -192,6 +192,8 @@ export interface ScopedConfigStore {
   getSpendLimitDurable(id: ScopeId): Promise<SpendLimit | null>;
   setSpendLimit(id: ScopeId, limit: SpendLimit | null): Promise<void>;
   getBrowseMaxSteps(id: ScopeId): number | null;
+  getSecretEnvDurable(id: ScopeId): Promise<Record<string, string> | null>;
+  setSecretEnv(id: ScopeId, env: Record<string, string> | null): Promise<void>;
   setBrowseMaxSteps(id: ScopeId, steps: number | null): Promise<void>;
   getCompactionSettings(): CompactionSettings;
   getCompactionSettingsDurable(): Promise<CompactionSettings>;
@@ -229,6 +231,7 @@ export interface ConfigStoreMaps {
   activitySeeds?: DurableMap<ScopedRow<"seeds", ActivitySeeds>>;
   browseMaxSteps?: DurableMap<ScopedRow<"steps", number>>;
   spendLimits?: DurableMap<ScopedRow<"limit", SpendLimit>>;
+  secretEnvs?: DurableMap<ScopedRow<"env", Record<string, string>>>;
   deploymentIdentity?: DurableMap<PersistedDeploymentIdentity>;
 }
 
@@ -254,6 +257,7 @@ const CONFIG_STORE_TABLES: Record<keyof ConfigStoreMaps, string> = {
   activitySeeds: "activity_seeds_configs",
   browseMaxSteps: "browse_max_steps_configs",
   spendLimits: "spend_limit_configs",
+  secretEnvs: "secret_env_configs",
   deploymentIdentity: "deployment_identity",
 };
 
@@ -367,6 +371,7 @@ export function createConfigStore(
     activitySeeds: field("activitySeeds", "seeds"),
     browseMaxSteps: field("browseMaxSteps", "steps"),
     spendLimits: field("spendLimits", "limit"),
+    secretEnvs: field("secretEnvs", "env"),
   } satisfies Partial<Record<SettingKey, unknown>>;
   const allSettings = Object.values(settings);
   const channelHeaderPinListeners = tenantListeners<[ScopeId]>("config channel-header-pin");
@@ -780,6 +785,8 @@ export function createConfigStore(
     setSpendLimit: (id, limit) => settings.spendLimits.set(id, limit),
     getBrowseMaxSteps: (id) => settings.browseMaxSteps.get(id) ?? null,
     setBrowseMaxSteps: (id, steps) => settings.browseMaxSteps.set(id, steps),
+    getSecretEnvDurable: async (id) => (await settings.secretEnvs.durable(id)) ?? null,
+    setSecretEnv: (id, env) => settings.secretEnvs.set(id, env),
     getCompactionSettings: () => compactionSettingsOf(tenantState().baseModels.get(org)),
     getCompactionSettingsDurable: async () => compactionSettingsOf(await baseModelStore.get(org)),
     setCompactionKeepPercent: (percent) => setOrgModelField("compactionKeepPercent", percent),

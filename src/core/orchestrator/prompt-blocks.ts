@@ -497,6 +497,7 @@ const SYSTEM_CONTEXT_ORDER = [
   "Crons scheduled here",
   "Personas",
   "Credentials",
+  "Missing secrets",
   "Skills",
 ] as const;
 

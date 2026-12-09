@@ -102,10 +102,11 @@ test("env credentials save the people, channels and bots they are shared with", 
   assert.equal(state.validate(state.collect()), "Add at least one person or choose org-wide access.");
 });
 
-test("secrets save with neither a host nor a variable name", () => {
+test("secrets shared with a bot save with neither a host nor a variable name", () => {
   const state = new CredentialState();
-  state.begin({ slug: "steel-team-a", name: "Steel A", delivery: "secret", grantees: ["channel:C1"], updatedAt: 1 });
+  state.begin({ slug: "keeper", name: "Keeper", delivery: "secret", grantees: ["persona:p1"], updatedAt: 1 });
   const body = state.collect();
+  assert.deepEqual(body.grantees, ["persona:p1"]);
   assert.equal(body.delivery, "secret");
   assert.equal(body.host, "");
   assert.equal(body.envKey, undefined);

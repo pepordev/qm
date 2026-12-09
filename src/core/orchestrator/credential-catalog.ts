@@ -21,7 +21,8 @@ import { entitledOrgWide, entitledScopes } from "../../resolution/context-filter
 import { isOpenScopeMember } from "../../resolution/sharing-access.ts";
 import type { IsCurrentSharedScopeMember } from "../../resolution/scope-membership.ts";
 import type { CommandCredential } from "../../tools/primitives.ts";
-import { personalScope, type ScopeId } from "../../types.ts";
+import { personalScope, type ScopeId, type SecretEnv } from "../../types.ts";
+import { effectiveSecretEnv } from "../../credentials/secret-env.ts";
 import type { OrchestratorDeps, OrchestratorInput } from "./types.ts";
 import type { Tenant } from "../../tenants/context.ts";
 
@@ -44,6 +45,8 @@ export interface CredentialCatalogTurn {
     Array<Awaited<ReturnType<Keychain["grantsForScope"]>>[number] & { grantScope: ScopeId }>
   >;
   serviceAllowed: (slug: string) => boolean;
+  secretEnv: Readonly<Record<string, string>>;
+  secretsOnly: boolean;
   aclGrantedServiceCredSlugs: () => Promise<ServiceCredGrants>;
   grantedServiceCredSlugs: (records: readonly PublicServiceCredential[]) => Promise<ServiceCredGrants>;
   orgWideAudience: boolean;
@@ -335,6 +338,7 @@ export async function registerServiceCredentials(
     internalAudience,
     resolution,
     serviceAllowed,
+    secretEnv,
     grantedServiceCredSlugs,
     authorizeServiceCredential,
     ownCredentialsAllowed,
@@ -401,7 +405,7 @@ export async function registerServiceCredentials(
     const lent = grantScope ? { grantScope } : {};
     const envKeys =
       credential.delivery === "secret"
-        ? Object.keys(input.credentialEnv ?? {}).filter((key) => input.credentialEnv![key] === credential.slug)
+        ? Object.keys(secretEnv).filter((key) => secretEnv[key] === credential.slug)
         : [credential.envKey ?? ""].filter(Boolean);
     if (credential.delivery !== "broker") {
       if ((!internalAudience && !external) || !envKeys.length) continue;
@@ -447,8 +451,8 @@ export async function registerServiceCredentials(
 }
 
 export function registerBrokeredTools(catalog: CredentialCatalog): void {
-  const { tenant, deps, input, actor, scopeId, strictReadOnly, brokeredTools, addCredentialToCatalog } = catalog;
-  if (!strictReadOnly && !input.credentialEnv && actor.type === "internal") {
+  const { tenant, deps, actor, scopeId, strictReadOnly, secretsOnly, brokeredTools, addCredentialToCatalog } = catalog;
+  if (!strictReadOnly && !secretsOnly && actor.type === "internal") {
     for (const tool of brokeredTools) {
       const broker = deps.layerBrokerFor?.(tool);
       if (!broker) continue;
@@ -506,11 +510,21 @@ export async function loadServiceCredentialGrants(turn: {
   scopeId: ScopeId;
   resolution: CredentialCatalogTurn["resolution"];
   strictReadOnly: boolean;
-  serviceAllowed: (slug: string) => boolean;
+  jobEnv: SecretEnv | undefined;
+  externalAllowed: (slug: string) => boolean;
 }) {
-  const { tenant, deps, conversation, scopeId, resolution, strictReadOnly, serviceAllowed } = turn;
-  const orgServiceCreds =
-    !strictReadOnly && deps.serviceCreds ? await deps.serviceCreds.listServiceCredentials(resolution.orgScopeId) : [];
+  const { tenant, deps, conversation, scopeId, resolution, strictReadOnly, jobEnv, externalAllowed } = turn;
+  const wornBot = resolution.personaScopeId && resolution.personaScopeId !== scopeId ? resolution.personaScopeId : null;
+  const [orgServiceCreds, ownEnv, botEnv] = await Promise.all([
+    !strictReadOnly && deps.serviceCreds ? deps.serviceCreds.listServiceCredentials(resolution.orgScopeId) : [],
+    strictReadOnly ? null : deps.config.getSecretEnvDurable(scopeId),
+    strictReadOnly || !wornBot ? null : deps.config.getSecretEnvDurable(wornBot),
+  ]);
+  const scopeEnv = botEnv || ownEnv ? { ...botEnv, ...ownEnv } : null;
+  const secretEnv = effectiveSecretEnv(scopeEnv, jobEnv);
+  const secretSlugs = new Set(Object.values(secretEnv));
+  const secretsOnly = jobEnv !== undefined && secretSlugs.size > 0;
+  const serviceAllowed = (slug: string): boolean => externalAllowed(slug) && (!secretsOnly || secretSlugs.has(slug));
   const entitled: ReturnType<typeof entitledScopes> = (...member) => [
     ...entitledScopes(false)(...member),
     ...(resolution.personaScopeId ? [resolution.personaScopeId] : []),
@@ -552,22 +566,25 @@ export async function loadServiceCredentialGrants(turn: {
     serviceCredRecords,
     grantedCredSlugs,
     appConnections,
+    secretEnv,
+    secretsOnly,
+    serviceAllowed,
   };
 }
 
-export function unavailableMappedSecret(
-  credentialEnv: Readonly<Record<string, string>>,
+export function unavailableSecrets(
+  secretEnv: Readonly<Record<string, string>>,
   records: readonly PublicServiceCredential[],
   granted: ServiceCredGrants,
   internalAudience: boolean,
-): string | undefined {
-  for (const [envKey, slug] of Object.entries(credentialEnv)) {
+): string[] {
+  return Object.entries(secretEnv).flatMap(([envKey, slug]) => {
     const record = records.find((candidate) => candidate.slug === slug);
     if (!record || record.delivery !== "secret" || !record.enabled || !record.hasSecret)
-      return `Secret "${slug}" for ${envKey} is missing or disabled.`;
-    if (!granted.has(slug)) return `Secret "${slug}" for ${envKey} is no longer shared with this job.`;
+      return [`Secret "${slug}" for ${envKey} is missing or disabled.`];
+    if (!granted.has(slug)) return [`Secret "${slug}" for ${envKey} isn't shared with this conversation.`];
     if (!internalAudience)
-      return `Secret "${slug}" for ${envKey} can't be used in a conversation with external guests.`;
-  }
-  return undefined;
+      return [`Secret "${slug}" for ${envKey} can't be used in a conversation with external guests.`];
+    return [];
+  });
 }
