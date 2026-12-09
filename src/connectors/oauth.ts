@@ -522,6 +522,7 @@ export interface PublicOAuthClient {
   tokenUrl: string;
   scopes: string[];
   clientId: string;
+  clientSecret?: string;
   resource?: string;
   label: string;
 }
@@ -591,7 +592,9 @@ export function withPublicOAuthClients(resolve: OAuthClientResolver): OAuthClien
   return async (provider, ctx) => {
     await publicOAuthClientsReady();
     const c = publicOAuth().clients.get(provider);
-    return c ? { id: c.clientId, secret: "", clientRef: `public:${provider}` } : resolve(provider, ctx);
+    return c
+      ? { id: c.clientId, secret: c.clientSecret ?? "", clientRef: `public:${provider}` }
+      : resolve(provider, ctx);
   };
 }
 

@@ -85,6 +85,7 @@ export function mcpPublicOAuthClients(servers: McpServer[]): PublicOAuthClient[]
             tokenUrl: s.oauthTokenUrl,
             scopes: s.oauthScopes ?? [],
             clientId: s.clientId,
+            ...(s.clientSecret ? { clientSecret: s.clientSecret } : {}),
             resource: s.url,
             label: s.name,
           },

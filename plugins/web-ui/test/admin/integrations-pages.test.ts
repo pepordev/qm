@@ -126,3 +126,54 @@ test("connectors save the OAuth client and delete it", async () => {
   ]);
   admin.close();
 });
+
+test("MCP servers card lists servers, defaults new ones to per-user sign-in, and saves only the chosen auth fields", async () => {
+  const saves: unknown[] = [];
+  let servers: object[] = [
+    {
+      id: "gitlab",
+      name: "GitLab",
+      url: "https://gitlab.com/api/v4/mcp",
+      auth: "oauth-user",
+      readOnly: false,
+      enabled: true,
+    },
+    { id: "docs", name: "Docs", url: "https://docs.example/mcp", auth: "none", readOnly: true, enabled: false },
+  ];
+  const admin = await mountPage("/settings/connectors", {
+    "/connector-catalog": { catalog: [] },
+    "/scopes/org:acme": { connectors: [] },
+    "/mcp-servers": () => ({ servers, tools: [{ name: "docs_search", serverId: "docs" }] }),
+    "PUT /mcp-servers/atlassian": ({ body }) => {
+      saves.push(body);
+      servers = [...servers, { id: "atlassian", ...body }];
+      return { ok: true, tools: ["search", "create_issue"] };
+    },
+  });
+  await admin.settle();
+  const gitlab = admin.document.querySelector('[data-mcp-server="gitlab"]')!.textContent!;
+  assert.match(gitlab, /Per-user sign-in/);
+  assert.doesNotMatch(gitlab, /Read-only turns/);
+  const docs = admin.document.querySelector('[data-mcp-server="docs"]')!.textContent!;
+  assert.match(docs, /Disabled/);
+  assert.match(docs, /Read-only turns/);
+
+  click(admin, "#mcp-add");
+  await admin.settle();
+  assert.equal(admin.document.getElementById("mcp-editor")!.classList.contains("hidden"), false);
+  type(admin, "#mcp-id", "Atlassian");
+  await admin.settle();
+  assert.equal(
+    admin.document.getElementById("mcp-callback")!.textContent,
+    "http://localhost/v1/connectors/oauth/atlassian/callback",
+  );
+  type(admin, "#mcp-name", "Atlassian");
+  type(admin, "#mcp-url", "https://mcp.atlassian.com/v1/mcp");
+  click(admin, "#mcp-save");
+  await admin.settle();
+  assert.deepEqual(plain(saves), [
+    { name: "Atlassian", url: "https://mcp.atlassian.com/v1/mcp", auth: "oauth-user", readOnly: false, enabled: true },
+  ]);
+  assert.equal(admin.document.getElementById("st-mcp-servers")!.textContent, "Saved. 2 tools found.");
+  admin.close();
+});
