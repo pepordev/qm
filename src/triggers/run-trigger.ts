@@ -59,6 +59,7 @@ export interface TriggerSpec extends Pick<
   | "attachments"
   | "infrequentCron"
   | "modelAccount"
+  | "credentialEnv"
   | "memoryNotebookOnly"
   | "botActor"
   | "approval"
@@ -464,6 +465,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       },
       ...(spec.cronScript ? { cronScript: spec.cronScript } : {}),
       ...(spec.cronScriptTrial ? { cronScriptTrial: true } : {}),
+      ...(spec.credentialEnv ? { credentialEnv: spec.credentialEnv } : {}),
       ...(spec.personaId ? { personaId: spec.personaId } : {}),
       ...(spec.botActor ? { botActor: true } : {}),
       ...(spec.infrequentCron ? { infrequentCron: true } : {}),

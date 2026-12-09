@@ -228,6 +228,7 @@ export function sessionContextOf(input: OrchestratorInput): SpawnMeta {
     ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
     ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
     ...(input.personaId ? { personaId: input.personaId } : {}),
+    ...(input.credentialEnv ? { credentialEnv: input.credentialEnv } : {}),
   };
 }
 
@@ -510,6 +511,7 @@ function childRunRequest(child: Session, meta: SpawnMeta, text: string, displayT
     ...(meta.fastMode !== undefined ? { fastMode: meta.fastMode } : {}),
     ...(meta.timezone ? { timezone: meta.timezone } : {}),
     ...(meta.personaId ? { personaId: meta.personaId } : {}),
+    ...(meta.credentialEnv ? { credentialEnv: meta.credentialEnv } : {}),
   };
 }
 

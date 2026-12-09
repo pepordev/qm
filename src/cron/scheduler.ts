@@ -35,7 +35,7 @@ const REPAIR_INTERVAL_MS = 60_000;
 
 type FireResult = { authzFailed: boolean; inFlight?: boolean };
 
-export type ScriptTrialCron = Pick<Cron, "owner" | "ownerScopeId" | "botActor">;
+export type ScriptTrialCron = Pick<Cron, "owner" | "ownerScopeId" | "botActor" | "env">;
 
 type RunNowResult =
   | { started: true; fireKey: string; settled: Promise<void> }
@@ -343,6 +343,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           ...(cron.title ? { title: cron.title } : {}),
           ...(personaId ? { personaId } : {}),
           ...(cron.script ? { cronScript: cron.script } : {}),
+          ...(cron.env ? { credentialEnv: cron.env } : {}),
           ...(notebookOnly ? { memoryNotebookOnly: true } : {}),
           ...(managedByQm ? { modelAccount: "company" as const } : {}),
           onClaimed: async () => {
@@ -685,6 +686,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           surface: "cron",
           cronScript: script,
           cronScriptTrial: true,
+          ...(cron.env ? { credentialEnv: cron.env } : {}),
         },
       );
       return result ?? { status: "refused", reason: outcome.note ?? "it did not run" };

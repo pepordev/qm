@@ -197,6 +197,8 @@ export function createCronShareMethods(
       if (!source) throw new Error(`no cron ${id}`);
       if (source.script)
         throw new Error("a cron with a script can't be shared with a person: its script runs with the owner's access");
+      if (source.env)
+        throw new Error("a cron with secrets can't be shared with a person: its secrets are chosen for its owner");
       const linkedTo = source.sharedFrom && !source.forkedAt ? source.sharedFrom : id;
       const existing = (await deps.crons.copiesOf(linkedTo)).find((c) => samePerson(c.owner, recipient));
       if (existing) return { copy: existing, existed: true };

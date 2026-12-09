@@ -22,6 +22,8 @@ import { currentTenant } from "../tenants/context.ts";
 
 export const COMPOSIO_ENV_KEY = "COMPOSIO_API_KEY";
 
+export type ServiceCredentialDelivery = "broker" | "env" | "secret";
+
 export function isBackendCredential(c: { envKey?: string; fields?: ReadonlyArray<{ envKey: string }> }): boolean {
   return c.envKey === COMPOSIO_ENV_KEY || c.fields?.some((f) => f.envKey === COMPOSIO_ENV_KEY) === true;
 }
@@ -39,7 +41,7 @@ type CredentialKind = "env" | "file" | "broker";
 
 interface BrokerDelivery {
   name: string;
-  delivery?: "broker" | "env";
+  delivery?: ServiceCredentialDelivery;
   envKey?: string;
   injection?: CredentialInjection;
   allowedMethods?: string[];
@@ -161,7 +163,7 @@ export interface ServiceCredentialInput {
   slug: string;
   name: string;
   secret?: string;
-  delivery?: "broker" | "env";
+  delivery?: ServiceCredentialDelivery;
   envKey?: string;
   host: string;
   injection?: CredentialInjection;
@@ -175,7 +177,7 @@ export interface ServiceCredentialInput {
 export interface PublicServiceCredential {
   slug: string;
   name: string;
-  delivery: "broker" | "env";
+  delivery: ServiceCredentialDelivery;
   envKey?: string;
   host: string;
   injection?: CredentialInjection;
@@ -194,7 +196,7 @@ export interface DecryptedServiceCredential {
   slug: string;
   name: string;
   secret: string;
-  delivery: "broker" | "env";
+  delivery: ServiceCredentialDelivery;
   envKey?: string;
   host: string;
   injection?: CredentialInjection;
@@ -740,7 +742,7 @@ export function createKeychain(deps: {
         );
       }
     } else if (input.envKey) {
-      throw new Error(`broker-delivery credential ${input.slug} must not carry an envKey`);
+      throw new Error(`${input.delivery ?? "broker"}-delivery credential ${input.slug} must not carry an envKey`);
     }
   }
 
@@ -772,6 +774,7 @@ export function createKeychain(deps: {
       broker: {
         name: input.name,
         ...(delivery === "env" ? { delivery, envKey: input.envKey! } : {}),
+        ...(delivery === "secret" ? { delivery } : {}),
         ...(input.injection ? { injection: input.injection } : {}),
         ...(input.allowedMethods ? { allowedMethods: input.allowedMethods.map((m) => m.toUpperCase()) } : {}),
         ...(input.allowedPathPrefixes ? { allowedPathPrefixes: input.allowedPathPrefixes } : {}),

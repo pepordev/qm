@@ -33,6 +33,7 @@ import {
   isValidBrokerPathPrefix,
   type DecryptedServiceCredential,
   type PublicServiceCredential,
+  type ServiceCredentialDelivery,
   type ServiceCredentialInput,
 } from "../../credentials/keychain.ts";
 import { parseTriggerBots, policyView } from "../../surface-cache/channel-policy-store.ts";
@@ -979,8 +980,9 @@ export const ADMIN_RESOURCES: readonly AdminResource[] = [
       }
       const name = typeof b.name === "string" && b.name.trim() ? b.name.trim() : "";
       const deliveryRaw = b.delivery === undefined ? (existing?.delivery ?? "broker") : b.delivery;
-      if (deliveryRaw !== "broker" && deliveryRaw !== "env") return { error: 'delivery must be "broker" or "env"' };
-      const delivery: "broker" | "env" = deliveryRaw;
+      if (deliveryRaw !== "broker" && deliveryRaw !== "env" && deliveryRaw !== "secret")
+        return { error: 'delivery must be "broker", "env" or "secret"' };
+      const delivery: ServiceCredentialDelivery = deliveryRaw;
       const envKey = typeof b.envKey === "string" && b.envKey.trim() ? b.envKey.trim() : undefined;
       if (delivery === "env") {
         if (!envKey || !isValidServiceCredentialEnvKey(envKey)) {
@@ -998,7 +1000,7 @@ export const ADMIN_RESOURCES: readonly AdminResource[] = [
       if (delivery === "broker" && !isValidBrokerHost(host)) {
         return { error: "broker delivery requires { host } (a bare hostname)" };
       }
-      if (delivery === "env" && host) return { error: "a pinned host only applies to broker delivery" };
+      if (delivery !== "broker" && host) return { error: "a pinned host only applies to broker delivery" };
       if (!existing && (typeof b.secret !== "string" || !b.secret)) {
         return { error: "a new credential requires a secret" };
       }
@@ -1049,7 +1051,7 @@ export const ADMIN_RESOURCES: readonly AdminResource[] = [
         name,
         delivery,
         ...(delivery === "env" ? { envKey } : {}),
-        host: delivery === "env" ? "" : host,
+        host: delivery === "broker" ? host : "",
         ...(typeof b.secret === "string" && b.secret ? { secret: b.secret } : {}),
         ...(delivery === "broker" && effectiveInjection && Object.keys(effectiveInjection).length
           ? { injection: effectiveInjection }

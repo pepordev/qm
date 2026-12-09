@@ -33,6 +33,7 @@ export interface CreateCronInput extends CreateTriggerInput {
   loopId?: string;
   sessionRef?: string;
   script?: CronScript;
+  env?: Record<string, string>;
   sharedFrom?: string;
 }
 
@@ -48,6 +49,7 @@ export interface CronPatch {
   owner?: string;
   sessionRef?: string | null;
   script?: CronScript | null;
+  env?: Record<string, string> | null;
   forkedAt?: number;
   sharedFrom?: null;
 }
@@ -125,6 +127,7 @@ function cronFields(patch: CronPatch): Partial<Cron> {
   if (patch.owner !== undefined) fields.owner = patch.owner;
   if (patch.sessionRef !== undefined) fields.sessionRef = patch.sessionRef ?? undefined;
   if (patch.script !== undefined) fields.script = patch.script ?? undefined;
+  if (patch.env !== undefined) fields.env = patch.env ?? undefined;
   if (patch.forkedAt !== undefined) fields.forkedAt = patch.forkedAt;
   if (patch.sharedFrom === null) fields.sharedFrom = undefined;
   return fields;
@@ -154,6 +157,7 @@ export function createCronStore(
         ...(input.loopId !== undefined ? [contentPart(input.loopId)] : []),
         ...(input.runtime ? [contentPart(input.runtime)] : []),
         ...(input.script ? [contentPart(input.script)] : []),
+        ...(input.env ? [contentPart(input.env)] : []),
         ...(input.sharedFrom ? [contentPart(input.sharedFrom)] : []),
       ]);
       return createDeduped(backing, contentId, (id) => ({
@@ -168,6 +172,7 @@ export function createCronStore(
         ...(input.sessionRef ? { sessionRef: input.sessionRef } : {}),
         ...(input.runtime ? { runtime: input.runtime } : {}),
         ...(input.script ? { script: input.script } : {}),
+        ...(input.env ? { env: input.env } : {}),
         ...(input.sharedFrom ? { sharedFrom: input.sharedFrom } : {}),
       }));
     },

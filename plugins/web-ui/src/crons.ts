@@ -46,6 +46,7 @@ export interface CronView {
   sharedFrom?: string;
   sharedBy?: string;
   forkedAt?: number;
+  env?: Record<string, string>;
   copies?: Array<{ id: string; owner: string; status: "on" | "paused" | "edited"; deliversTo?: string }>;
 }
 
@@ -515,6 +516,21 @@ function openCron(c: CronView, opts: { push?: boolean; refreshRuns?: boolean } =
             : html`<div class="cron-banner">Shared from ${cronScopeLabel(c)}. You can view it, but not change it.</div>`
         }
         ${cronCopyBanner(c)} ${cronInstructions(c, manageable)} ${cronScheduleSection(c, manageable)}
+        ${
+          c.env
+            ? cronSection(
+                "Secrets",
+                html`<div class="cron-card cron-when">
+                  <div>
+                    ${Object.entries(c.env).map(
+                      ([key, slug]) => html`<div class="cron-when-main"><code>${key}</code> ← ${slug}</div>`,
+                    )}
+                    <div class="cron-when-sub">Its runs get only these organization credentials.</div>
+                  </div>
+                </div>`,
+              )
+            : nothing
+        }
         ${cronSection(
           "Delivers to",
           cronDeliveryList(c, mine, mine && !c.copies ? (cronShares.get(c.id) ?? []) : [], () =>

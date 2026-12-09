@@ -50,6 +50,7 @@ import type { UserModelCredentialStore } from "../model/user-model-credential-st
 import type { McpServerStore } from "../mcp/mcp-server-store.ts";
 import type { McpToolService } from "../mcp/mcp-tool-service.ts";
 import type { AclStore } from "../acl/acl-store.ts";
+import type { ServiceCredentialStore } from "../credentials/keychain.ts";
 import type { SkillStore, Skill, SkillResolution } from "../skills/skill-store.ts";
 import type { SkillPack, NewSkillPack, SkillPackStore } from "../skills/skill-pack-store.ts";
 import type { SkillPackFetcher } from "../skills/pack-fetcher.ts";
@@ -928,6 +929,7 @@ export interface AppDeps {
   customProviders: CustomProviderStore;
   refreshCustomProviders: () => Promise<void>;
   acl: AclStore;
+  serviceCreds?: Pick<ServiceCredentialStore, "listServiceCredentials">;
   admin: AdminService;
   skills: SkillStore;
   skillPacks?: SkillPackStore;

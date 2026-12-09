@@ -255,7 +255,7 @@ export async function grantedCredential(
     if (!(error instanceof KeychainError)) throw error;
     return { status: error.status, code: "credential_unavailable", message: error.message, host: "" };
   }
-  if (!rec || !rec.enabled || rec.delivery === "env")
+  if (!rec || !rec.enabled || rec.delivery === "env" || rec.delivery === "secret")
     return {
       status: 404,
       code: "credential_unavailable",

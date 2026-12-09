@@ -2420,7 +2420,7 @@ export function buildApp(
                   const record = nonDeploymentCredential(
                     await serviceCreds.getServiceCredentialSecret(scopeId("org", config.orgId), slug),
                   );
-                  return record && record.delivery !== "env" ? record : undefined;
+                  return record?.delivery === "broker" ? record : undefined;
                 },
                 connectorToken: async (host, principalId) =>
                   (await keychain.connectorAccessToken(host, principalId)) ?? undefined,
@@ -2541,6 +2541,7 @@ export function buildApp(
     mcpToolService,
     modelCredentialFetch: overrides.modelCredentialFetch,
     acl,
+    serviceCreds,
     admin,
     isOrgAdmin,
     skills,

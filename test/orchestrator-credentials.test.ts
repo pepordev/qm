@@ -580,6 +580,53 @@ test("env-delivery credentials are gated by service-cred grants — no grant, no
   );
 });
 
+test("a job mapping secrets gets only those, under its own names, and fails once one stops being shared", async () => {
+  const built = buildApp(signedConfig());
+  const { app, sandbox, serviceCreds, acl } = built;
+  const org = scopeId("org", "default-org");
+  for (const [slug, secret] of Object.entries({ "steel-team-a": "key-a", "steel-team-b": "key-b" }))
+    await serviceCreds.setServiceCredential(org, { slug, name: slug, delivery: "secret", secret, host: "" });
+  await serviceCreds.setServiceCredential(org, {
+    slug: "browse-steel",
+    name: "Steel",
+    delivery: "env",
+    envKey: "STEEL_ORG_KEY",
+    secret: "org-key",
+    host: "",
+  });
+  await grantCred(acl, org, "steel-team-a", scopeId("personal", "U1"));
+  await grantCred(acl, org, "steel-team-b");
+  await grantCred(acl, org, "browse-steel");
+  const executions: SandboxHandle[] = [];
+  const realRun = sandbox.run.bind(sandbox);
+  sandbox.run = (handle, command, opts) => {
+    executions.push(handle);
+    return realRun(handle, command, opts);
+  };
+  const job = (threadRef: string, credentials: string[]) =>
+    dm(`!execute ${JSON.stringify({ command: "echo keys", credentials })}`, {
+      conversation: { kind: "dm", threadRef },
+      origin: { kind: "automation", fire: true },
+      credentialEnv: { STEEL_API_KEY: "steel-team-a" },
+    });
+
+  const res = await app.turn(job("dm:U1:job1", ["steel-team-a"]));
+  assert.equal(res.status, "ok");
+  assert.equal(executions.at(-1)?.env?.STEEL_API_KEY, "key-a");
+  assert.equal(executions.at(-1)?.env?.STEEL_ORG_KEY, undefined);
+  await app.turn(job("dm:U1:job2", ["steel-team-b", "browse-steel"]));
+  assert.ok(!executions.some((handle) => handle.env?.STEEL_ORG_KEY || handle.env?.STEEL_API_KEY === "key-b"));
+
+  await acl.revoke(
+    tenant,
+    org,
+    encodeRef(serviceCredRef("steel-team-a")),
+    scopeId("personal", "U1"),
+    "admin@default-org",
+  );
+  assert.match(await failedTurnError(built, job("dm:U1:job3", ["steel-team-a"])), /no longer shared with this job/);
+});
+
 test("admin-configured browse step limit rides provision env (BROWSE_LAB_MAX_STEPS)", async () => {
   const config = signedConfig();
   const built = buildApp(config);

@@ -199,6 +199,7 @@ export interface SpawnMeta {
   isolation?: ChildIsolation;
   persistent?: boolean;
   retired?: boolean;
+  credentialEnv?: Record<string, string>;
 }
 
 export interface Session {
@@ -485,6 +486,7 @@ export interface TurnRequest {
   gatewayContext?: GatewayContext;
   cronScript?: import("./triggers/types.ts").CronScript;
   cronScriptTrial?: boolean;
+  credentialEnv?: Record<string, string>;
   infrequentCron?: boolean;
   modelAccount?: "company";
   personaId?: string;
