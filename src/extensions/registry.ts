@@ -10,7 +10,10 @@ import type { PersonaService } from "../personas/persona-service.ts";
 import type { Sandbox } from "../sandbox/sandbox.ts";
 import type { TriggerDeps } from "../triggers/run-trigger.ts";
 import type { TriggerBase } from "../triggers/types.ts";
-import type { Destination, ScopeId } from "../types.ts";
+import type { Destination, ScopeId, TurnRequest } from "../types.ts";
+import type { Tenant } from "../tenants/context.ts";
+import type { SessionStore } from "../sessions/session-store.ts";
+import type { DeliveryStore } from "../delivery/delivery-store.ts";
 
 export interface ExtensionSandboxError {
   category: string;
@@ -77,8 +80,18 @@ export interface TriggerHooks {
   }): Promise<boolean | undefined>;
 }
 
+export interface TurnHooks {
+  continueThread?(input: {
+    tenant: Tenant;
+    req: TurnRequest;
+    sessions: Pick<SessionStore, "getByThread">;
+    deliveries: Pick<DeliveryStore, "posted">;
+  }): Promise<string | undefined>;
+}
+
 export interface QmExtension {
   name: string;
+  turns?: TurnHooks;
   validate?(env: NodeJS.ProcessEnv): void;
   sandboxBackends?: SandboxBackendExtension[];
   deployProviders?: DeployProviderExtension[];
@@ -137,6 +150,16 @@ export async function extensionDeliveryVisible(
   for (const hooks of triggerHooks()) {
     const verdict = await hooks.deliveryVisible?.(input);
     if (verdict !== undefined) return verdict;
+  }
+  return undefined;
+}
+
+export async function extensionContinuedThread(
+  input: Parameters<NonNullable<TurnHooks["continueThread"]>>[0],
+): Promise<string | undefined> {
+  for (const e of registered) {
+    const threadRef = await e.turns?.continueThread?.(input);
+    if (threadRef) return threadRef;
   }
   return undefined;
 }

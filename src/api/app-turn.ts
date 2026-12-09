@@ -1,3 +1,5 @@
+import { extensionContinuedThread } from "../extensions/registry.ts";
+import { ambientTenant } from "../tenants/context.ts";
 import { isSystemActor, personaSlackAccount } from "../types.ts";
 import { AUTOMATION_SESSION_SURFACES } from "../../plugins/chassis/src/session-surfaces.ts";
 import { externalSlackRequestAllowed } from "../resolution/external-slack.ts";
@@ -260,8 +262,22 @@ export function createTurnMethods(
     return deps.advisoryLock.withLock("session-tree-admission", stop);
   }
   const stopRun = (run: Run, tree: boolean, botRunsOnly = false) => stopThread(run.sessionId, run, tree, botRunsOnly);
+  async function continuedThread(req: TurnRequest): Promise<TurnRequest> {
+    if (req.continuesThread || req.botActor || req.origin?.kind !== "human") return req;
+    const threadRef = await (async () =>
+      extensionContinuedThread({
+        tenant: ambientTenant(),
+        req,
+        sessions: deps.sessions,
+        deliveries: deps.deliveries,
+      }))().catch(swallowAs("turn: continued thread", undefined));
+    return threadRef && threadRef !== req.conversation.threadRef
+      ? { ...req, continuesThread: req.conversation.threadRef, conversation: { ...req.conversation, threadRef } }
+      : req;
+  }
   const methods: ReturnType<typeof createTurnMethods> = {
     async turn(req: TurnRequest, replay?: { signalDedupKey: string }): Promise<TurnResult> {
+      req = await continuedThread(req);
       const historicalSlack = Object.keys(deps.externalSlackPolicies ?? {}).length
         ? (await deps.sessions.getByThread(req.conversation.threadRef))?.surface === "slack"
         : false;
@@ -450,6 +466,7 @@ export function createTurnMethods(
 
       const input = {
         surface: req.surface,
+        ...(req.continuesThread ? { continuesThread: req.continuesThread } : {}),
         ...(req.linkedWebContinuation ? { linkedWebContinuation: req.linkedWebContinuation } : {}),
         ...(req.surfaceOrigin ? { surfaceOrigin: req.surfaceOrigin } : {}),
         ...(req.spawned && req.sessionSenderId ? { sessionSenderId: req.sessionSenderId } : {}),
