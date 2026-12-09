@@ -213,6 +213,36 @@ test("resolvePrincipal claim=email rejects missing or unverified emails", async 
   );
 });
 
+test("resolvePrincipal emailVerifiedClaim reads the attestation from the ID token only", async () => {
+  const rule = { claim: "email" as const, emailVerifiedClaim: "xms_edov" };
+  for (const value of [true, "true", 1, "1"]) {
+    assert.deepEqual(
+      await resolvePrincipal(rule, { sub: "e", claims: { xms_edov: value }, userinfo: { email: "A@acme.com" } }),
+      { sub: "a@acme.com" },
+    );
+  }
+  for (const claims of [{}, { xms_edov: false }, { xms_edov: 0 }, { email_verified: true }]) {
+    await assert.rejects(
+      resolvePrincipal(rule, { sub: "e", claims, userinfo: { email: "a@acme.com", email_verified: true } }),
+      /not verified/,
+    );
+  }
+  await assert.rejects(
+    resolvePrincipal(rule, { sub: "e", claims: {}, userinfo: { email: "a@acme.com", xms_edov: true } }),
+    /not verified/,
+  );
+});
+
+test("resolvePrincipal emailVerifiedClaim keeps the domain and allowlist checks", async () => {
+  await assert.rejects(
+    resolvePrincipal(
+      { claim: "email", emailVerifiedClaim: "xms_edov", allowedEmailDomain: "acme.com" },
+      { sub: "e", claims: { xms_edov: true }, userinfo: { email: "a@evil.com" } },
+    ),
+    /outside the permitted domain/,
+  );
+});
+
 test("resolvePrincipal allowedEmailDomain gates the email suffix and the hd claim", async () => {
   const rule = { claim: "email" as const, allowedEmailDomain: "example.com" };
   const ok = await resolvePrincipal(rule, {
