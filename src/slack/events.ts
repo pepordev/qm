@@ -226,15 +226,22 @@ export function registerSlackEvents(
           await mirrorDeletionEvent(client, { container: m.channel, ts: m.message.ts });
         return;
       }
+      const subject = m.message ?? m.previous_message ?? m;
+      let storeOnly = false;
       if (
         !(await actorAllowed(
           client,
-          isOwnSlackMessage(m.message ?? m.previous_message ?? m, ids.botUserId, ids.ownBotId)
+          isOwnSlackMessage(subject, ids.botUserId, ids.ownBotId)
             ? ids.botUserId
             : (m.user ?? m.message?.user ?? m.previous_message?.user),
         ))
       ) {
-        if (m.channel_type === "im" && shouldProcessMessage(m, ids.botUserId, ids.ownBotId)) {
+        if (
+          (m.channel_type === "channel" || m.channel_type === "group" || m.channel_type === "mpim") &&
+          Boolean(subject.bot_id || (m.message ?? m).subtype === "bot_message")
+        ) {
+          storeOnly = true;
+        } else if (m.channel_type === "im" && shouldProcessMessage(m, ids.botUserId, ids.ownBotId)) {
           await denyDirectApproach(client, {
             channel: m.channel,
             userId: m.user,
@@ -243,7 +250,7 @@ export function registerSlackEvents(
             isBot: isBotAuthored(m),
           });
         }
-        return;
+        if (!storeOnly) return;
       }
       if (m.subtype === "message_changed" && m.message) {
         const textChanged = m.previous_message?.text === undefined || m.previous_message.text !== m.message.text;
@@ -254,6 +261,7 @@ export function registerSlackEvents(
             ...(!shouldProcessMessage(m.message, "", "") ? { handled: true } : {}),
             ...(editedAt > 0 ? { editedAt: Math.round(editedAt * 1000) } : {}),
             ...(m.channel_type === "im" ? { kind: "dm" as const } : {}),
+            ...(storeOnly ? { senderGated: true } : {}),
           });
         return;
       }
@@ -275,6 +283,7 @@ export function registerSlackEvents(
         await mirrorMessageEvent(m, client, {
           handled: true,
           ...(m.channel_type === "im" ? { kind: "dm" } : {}),
+          ...(storeOnly ? { senderGated: true } : {}),
         });
         return;
       }
@@ -319,9 +328,17 @@ export function registerSlackEvents(
         const notOurs = isMention || mentionsAny(others, m.text ?? "") || writtenByAny(others, m);
         const threadTs = m.thread_ts;
         const willDispatch = Boolean(
-          threadReply && !notOurs && threadTs && (await botHasStakeInThread(client, m.channel, threadTs, m.ts)),
+          !storeOnly &&
+          threadReply &&
+          !notOurs &&
+          threadTs &&
+          (await botHasStakeInThread(client, m.channel, threadTs, m.ts)),
         );
-        await mirrorMessageEvent(m, client, willDispatch ? { handled: true } : {});
+        await mirrorMessageEvent(m, client, {
+          ...(willDispatch ? { handled: true } : {}),
+          ...(storeOnly ? { senderGated: true } : {}),
+        });
+        if (storeOnly) return;
         if (!threadReply) return;
         if (notOurs) return;
         if (!willDispatch) {

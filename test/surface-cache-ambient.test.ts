@@ -937,6 +937,53 @@ test("a trigger bot's post is tagged as a trigger by its Slack ID; an unlisted b
   }
 });
 
+test("trigger bots — a sender-gated bot post wakes the judge only when the channel lists the bot", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    const container = "C-gated";
+    await built.app.setChannelPolicy(container, "watch", "U-admin", { B01DEPLOY: { name: "deploybot" } });
+    await built.app.ingestSurfaceEvents([
+      {
+        container,
+        ts: "1.0",
+        botId: "B09RANDOM",
+        authorName: "RandomBot",
+        text: "beep boop !engage !post go",
+        bot: true,
+        senderGated: true,
+        createdAt: 1,
+      },
+    ]);
+    await sleep(300);
+    assert.equal(
+      (await built.ambientJudgments!.list({ container })).length,
+      0,
+      "an unlisted sender-gated bot never wakes the judge, even under standing orders",
+    );
+    assert.equal(((await built.deliveries.pending("slack")) as any[]).length, 0);
+    const stored = await built.app.readSurfaceMessages(container, { noFallback: true });
+    assert.equal(stored[0]?.senderGated, true, "the gated post is still stored as context");
+
+    await built.app.ingestSurfaceEvents([
+      {
+        container,
+        ts: "2.0",
+        botId: "B01DEPLOY",
+        authorName: "DeployBot",
+        text: "deploy failed",
+        bot: true,
+        senderGated: true,
+        createdAt: 2,
+      },
+    ]);
+    const [row] = await judged(built.ambientJudgments!, container, (rows) => rows.some((r) => r.prompt));
+    assert.match(row!.prompt!, /from="bot" author="DeployBot"[^>]*trigger[^>]*>deploy failed</);
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
 test("scheduled check-in: empty delta is still judged and renders the scheduled line; cursor untouched (§6.2)", async () => {
   const built = freshApp();
   built.runtime.start();
