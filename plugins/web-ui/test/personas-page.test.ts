@@ -435,7 +435,6 @@ test("a reader sees each part of the persona with nothing to add or remove", asy
   assert.deepEqual(sections(main), {
     Skills: { actions: [], items: [] },
     Crons: { actions: ["New cron"], items: [] },
-    Credentials: { actions: [], items: ["github"] },
     "Channels and groups": { actions: [], items: ["#design"] },
     "Who has access": { actions: [], items: ["You"] },
   });
@@ -529,38 +528,11 @@ test("Add channel searches your Slack channels in a picker modal and adds one wi
   assert.deepEqual(putBody(), { access: [{ scopeId: "personal:tester", role: "owner" }] });
 });
 
-test("an owner attaches one of their credentials and detaches one", async () => {
+test("the bot page has no keychain Credentials section: bots use only mapped secrets (pdev patch 0014)", async () => {
   const { main } = await openPersonaPage("Ada");
-  button(main, "Attach").click();
-  await settle();
-  const dialog = document.querySelector<HTMLDialogElement>("dialog.bot-pick")!;
-  const choices = [...dialog.querySelectorAll<HTMLButtonElement>(".bot-pick-row")];
-  assert.deepEqual(
-    choices.map((c) => [
-      [c.querySelector(".bot-pick-name")?.textContent?.trim(), c.querySelector(".bot-pick-meta")?.textContent?.trim()]
-        .filter(Boolean)
-        .join(" "),
-      c.disabled,
-    ]),
-    [
-      ["github octo", true],
-      ["linear", false],
-    ],
-  );
-  calls = [];
-  choices[1]!.click();
-  await settle();
-  assert.deepEqual(
-    calls.filter((c) => c.method !== "GET").map((c) => [c.method, c.path, c.body]),
-    [["POST", "/api/personas/p-ada/credentials", { credentialId: "cred-lin" }]],
-  );
-  calls = [];
-  main.querySelector<HTMLButtonElement>('button[aria-label="Detach github"]')!.click();
-  await settle();
-  assert.deepEqual(
-    calls.filter((c) => c.method !== "GET").map((c) => [c.method, c.path]),
-    [["DELETE", "/api/personas/p-ada/credentials/g-1"]],
-  );
+  assert.equal(main.querySelector('button[aria-label="Detach github"]'), null);
+  assert.ok(![...main.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Attach"));
+  assert.ok(![...main.querySelectorAll("h3, h2")].some((h) => h.textContent?.trim() === "Credentials"));
 });
 
 test("New cron and Ask QM open a chat wearing the persona with the request started", async () => {

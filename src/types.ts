@@ -90,6 +90,15 @@ export function isSystemActor(actorId: string | undefined): boolean {
   return !!actorId?.startsWith("system:");
 }
 
+export function botActingScope(principalId: string): ScopeId | undefined {
+  const scope = actingScope(principalId);
+  return scope?.startsWith("persona:") ? scope : undefined;
+}
+
+export function botGrantsUsable(grantScope: ScopeId, actingBot: ScopeId | undefined): boolean {
+  return !grantScope.startsWith("persona:") || grantScope === actingBot;
+}
+
 export function actingScope(principalId: string): ScopeId | undefined {
   return isSystemActor(principalId) ? (principalId.slice(scopeActor("" as ScopeId).length) as ScopeId) : undefined;
 }

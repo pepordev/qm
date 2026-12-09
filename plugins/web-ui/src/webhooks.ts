@@ -389,10 +389,12 @@ function openWebhook(w: WebhookView, opts: { push?: boolean; editing?: WebhookEd
                 <label>Secrets</label>
                 <div class="value pre">
                   ${Object.entries(w.env)
-                    .map(([key, slug]) => `${key} ← ${slug ?? "dropped from the project"}`)
+                    .map(([key, slug]) => `${key} ← ${slug ?? "dropped"}`)
                     .join("\n")}
                 </div>
-                <div class="hint">On top of its project's secrets. Its runs get no other organization credential.</div>
+                <div class="hint">
+                  Overrides its bot's or channel's secrets per variable. Its runs get no other organization credential.
+                </div>
               </div>`
             : ""
         }

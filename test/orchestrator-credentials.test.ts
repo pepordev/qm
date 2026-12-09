@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scopeId, type SecretEnv } from "../src/types.ts";
+import { scopeActor, scopeId, type SecretEnv } from "../src/types.ts";
 import {
   buildApp,
   freshApp,
@@ -631,43 +631,36 @@ test("a job mapping secrets gets only those, under its own names, and fails once
   );
 });
 
-test("a bot's secrets reach its jobs alone unless dropped, and stop once unshared", async () => {
+test("a secret granted to a bot is usable by its jobs that map it and by people through the bot's mapping, own keys first", async () => {
   const built = buildApp(signedConfig());
   const { app, sandbox, serviceCreds, acl } = built;
   const org = scopeId("org", "default-org");
+  for (const [slug, secret] of Object.entries({ "keeper-a": "a", "keeper-b": "b" }))
+    await serviceCreds.setServiceCredential(org, { slug, name: slug, delivery: "secret", secret, host: "" });
   await serviceCreds.setServiceCredential(org, {
-    slug: "keeper",
-    name: "Keeper",
-    delivery: "secret",
-    secret: "k",
-    host: "",
-  });
-  await serviceCreds.setServiceCredential(org, {
-    slug: "browse-steel",
+    slug: "bot-steel",
     name: "Steel",
     delivery: "env",
-    envKey: "STEEL_ORG_KEY",
-    secret: "org-key",
+    envKey: "STEEL_BOT_KEY",
+    secret: "bot-key",
     host: "",
   });
   await app.upsertDirectory([{ principalId: "U1", displayName: "One", type: "internal" }]);
   const created = await app.personas!.create("U1", { name: "Ops" });
   assert.equal(created.status, "ok");
   const botScope = scopeId("persona", (created as { value: { id: string } }).value.id);
-  await built.config.setSecretEnv(botScope, { KEEPER: "keeper" });
-  await grantCred(acl, org, "keeper", botScope);
-  await grantCred(acl, org, "browse-steel");
+  for (const slug of ["keeper-a", "keeper-b", "bot-steel"]) await grantCred(acl, org, slug, botScope);
   const executions: SandboxHandle[] = [];
   const realRun = sandbox.run.bind(sandbox);
   sandbox.run = (handle, command, opts) => {
     executions.push(handle);
     return realRun(handle, command, opts);
   };
-  const job = async (credentials: string[], env?: SecretEnv) => {
+  const job = async (credentials: string[], env?: SecretEnv, owner = scopeActor(botScope)) => {
     const cron = await built.crons.create({
       ownerScopeId: botScope,
-      owner: "U1",
-      createdBy: "U1",
+      owner,
+      createdBy: owner,
       action: "report the keys",
       script: { command: "echo keys", credentials },
       schedule: { everyMs: 60_000 },
@@ -679,12 +672,35 @@ test("a bot's secrets reach its jobs alone unless dropped, and stop once unshare
     return { env: executions.slice(ran).at(-1)?.env, outcome: `${fire?.status}: ${fire?.note ?? ""}` };
   };
 
-  assert.equal((await job(["keeper"])).env?.KEEPER, "k");
-  assert.equal((await job(["browse-steel"])).env, undefined);
-  assert.equal((await job(["browse-steel"], { KEEPER: null })).env?.STEEL_ORG_KEY, "org-key");
+  assert.equal((await job(["keeper-a"])).env?.KEEPER_CREDENTIALS, undefined);
+  assert.equal((await job(["bot-steel"])).env?.STEEL_BOT_KEY, undefined);
+  assert.equal((await job(["keeper-a"], { KEEPER_CREDENTIALS: "keeper-a" })).env?.KEEPER_CREDENTIALS, "a");
+  assert.equal((await job(["keeper-b"], { KEEPER_CREDENTIALS: "keeper-b" })).env?.KEEPER_CREDENTIALS, "b");
+  assert.match((await job(["keeper-a"], { KEEPER_CREDENTIALS: "keeper-a" }, "U1")).outcome, /isn't shared/);
 
-  await acl.revoke(tenant, org, encodeRef(serviceCredRef("keeper")), botScope, "admin@default-org");
-  assert.match((await job(["keeper"])).outcome, /isn't shared with this conversation/);
+  await built.config.setSecretEnv(botScope, { KEEPER_CREDENTIALS: "keeper-b" });
+  assert.equal((await job(["keeper-b"])).env?.KEEPER_CREDENTIALS, "b");
+  assert.equal((await job(["keeper-a"], { KEEPER_CREDENTIALS: "keeper-a" })).env?.KEEPER_CREDENTIALS, "a");
+  assert.match((await job(["keeper-a"], { KEEPER_CREDENTIALS: "keeper-a" }, "U1")).outcome, /isn't shared/);
+
+  const chat = { kind: "dm" as const, threadRef: "dm:U1:ops" };
+  const say = (text: string) => app.turn(dm(text, { conversation: chat }));
+  const opened = await say("hi");
+  const session = (await built.sessions.get(opened.sessionId!))!;
+  assert.equal((await app.personas!.assign("U1", session, botScope.slice("persona:".length))).status, "ok");
+  const keys = async (credentials: string[]) => {
+    const ran = executions.length;
+    await say(`!execute ${JSON.stringify({ command: "echo keys", credentials })}`);
+    return executions.slice(ran).at(-1)?.env;
+  };
+  assert.equal((await keys(["keeper-b"]))?.KEEPER_CREDENTIALS, "b");
+  assert.equal(await keys(["keeper-a"]), undefined);
+  assert.equal(await keys(["bot-steel"]), undefined);
+  await built.keychain!.save({ ownerId: "U1", service: "keeper", secret: "mine", envKey: "KEEPER_CREDENTIALS" });
+  assert.equal(await keys(["keeper-b"]), undefined);
+
+  await acl.revoke(tenant, org, encodeRef(serviceCredRef("keeper-a")), botScope, "admin@default-org");
+  assert.match((await job(["keeper-a"], { KEEPER_CREDENTIALS: "keeper-a" })).outcome, /isn't shared/);
 });
 
 test("admin-configured browse step limit rides provision env (BROWSE_LAB_MAX_STEPS)", async () => {

@@ -260,7 +260,7 @@ test("a persona's page lists its skills and the crons from conversations with it
   }
 });
 
-test("credentials attached by an owner reach every turn that uses the persona, and leave with it", async () => {
+test("keychain credentials attached to a persona reach no turn: a bot uses only its mapped secrets", async () => {
   const { built, personas, sysprompt } = setup();
   const keychain = built.keychain;
   assert.ok(keychain, "keychain is configured in tests");
@@ -285,15 +285,26 @@ test("credentials attached by an owner reach every turn that uses the persona, a
   const handle = credentialHandle(credential);
   assert.ok(!opened.reply.includes(handle));
   ok(await personas.assign(BOB, (await built.sessions.get(opened.sessionId))!, ada.id));
-  assert.ok((await sysprompt(BOB, dm)).reply.includes(handle));
-
-  ok(await personas.remove(ALICE, ada.id, () => {}));
   assert.ok(!(await sysprompt(BOB, dm)).reply.includes(handle));
+
+  const own = await sysprompt(scopeActor(scopeId("persona", ada.id)), {
+    kind: "dm",
+    threadRef: `dm:system-persona-${ada.id}:creds`,
+  });
+  ok(await personas.assign(ALICE, (await built.sessions.get(own.sessionId))!, ada.id));
+  assert.ok(
+    !(
+      await sysprompt(scopeActor(scopeId("persona", ada.id)), {
+        kind: "dm",
+        threadRef: `dm:system-persona-${ada.id}:creds`,
+      })
+    ).reply.includes(handle),
+  );
 });
 
 const ownerOf = (who: string) => ({ scopeId: scopeId("personal", who), role: "owner" as const });
 
-test("what a persona holds reaches the turns that wear it, and only its writers can give it a computer", async () => {
+test("a persona's files reach the turns that wear it, its granted credentials don't, and only its writers can give it a computer", async () => {
   const { built, personas, sysprompt, say } = setup();
   const ada = ok(await personas.create(ALICE, { name: "Ada" }));
   const home = scopeId("persona", ada.id);
@@ -327,13 +338,9 @@ test("what a persona holds reaches the turns that wear it, and only its writers 
   ];
   assert.deepEqual(await reads(), [false, false]);
   ok(await personas.assign(ALICE, (await built.sessions.getByThread(dm.threadRef))!, ada.id));
-  assert.deepEqual(await reads(), [true, true]);
-  const onBox = {
-    command: 'test -n "$AGENT_CREDENTIAL_TOKEN" && echo "lent to ${AGENT_API_URL%%:*}"',
-    credentials: ["ada-search"],
-    sandboxId: box.id,
-  };
-  assert.equal(await say(ALICE, dm, `!execute ${JSON.stringify(onBox)}`), "lent to https");
+  assert.deepEqual(await reads(), [false, true]);
+  const onBox = { command: "echo on the box", sandboxId: box.id };
+  assert.equal(await say(ALICE, dm, `!execute ${JSON.stringify(onBox)}`), "on the box");
 });
 
 test("a webhook a persona holds fires wearing the persona", async () => {
@@ -358,7 +365,7 @@ test("a webhook a persona holds fires wearing the persona", async () => {
   );
 });
 
-test("credentials attached to a persona reach a Slack bot's turns that use it", async () => {
+test("credentials attached to a persona do not reach a Slack bot's turns that use it", async () => {
   const { built, personas, sysprompt } = setup();
   const BOT = "U_RELEASEBOT";
   const ada = ok(await personas.create(ALICE, { name: "Ada" }));
@@ -378,7 +385,7 @@ test("credentials attached to a persona reach a Slack bot's turns that use it", 
   const dm = { kind: "dm" as const, threadRef: "dm:U_RELEASEBOT:creds" };
   const opened = await sysprompt(BOT, dm, true);
   ok(await personas.assign(BOT, (await built.sessions.get(opened.sessionId))!, ada.id));
-  assert.ok((await sysprompt(BOT, dm, true)).reply.includes(credentialHandle(credential)));
+  assert.ok(!(await sysprompt(BOT, dm, true)).reply.includes(credentialHandle(credential)));
 });
 
 test("linking a sign-in keeps persona authorship and grants with the person", async () => {

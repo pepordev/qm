@@ -1,6 +1,6 @@
 import { html, nothing, render, type TemplateResult } from "lit";
 import { live } from "lit/directives/live.js";
-import { KeyRound, Pin, Plus, Trash2, X } from "lucide";
+import { Pin, Plus, Trash2, X } from "lucide";
 import { errMessage } from "../../chassis/src/errors";
 import { api, isSharedScopeId, type ProjectIcon } from "./core-bridge";
 import { listBackLink } from "./list-page";
@@ -12,7 +12,7 @@ import { loadPersonaSlack, personaSlackSection, resetPersonaSlack } from "./pers
 import { sendToNewChat } from "./bot-chat";
 import { BOT_BG_COLORS, botAvatarTpl, botTintStyle } from "./bot-presence";
 import { stopWatchingBots } from "./bot-watch";
-import { openChannelPicker, openCredentialPicker, personaAccessRowTpl, updatePersonaAccess } from "./bot-pickers";
+import { openChannelPicker, personaAccessRowTpl, updatePersonaAccess } from "./bot-pickers";
 import { scopeGlyph } from "./contexts";
 import { disambiguateScopeLabels, scopeIdentity } from "./share-dialog";
 import { cronScheduleSummary } from "./cron-format";
@@ -188,29 +188,6 @@ function cronsSection(persona: PersonaDetail): TemplateResult {
   );
 }
 
-function credentialsSection(persona: PersonaDetail, reload: (flash: Flash) => void): TemplateResult {
-  const owner = canSharePersona(persona.role);
-  const body = persona.credentials.length
-    ? html`<div class="persona-skill-list">
-        ${persona.credentials.map((credential) =>
-          removableRow(
-            html`<span class="persona-channel-glyph">${icon(KeyRound, 14)}</span>`,
-            credential.service,
-            credential.ownerId === appState.me?.user ? "Yours" : `From ${credential.ownerId}`,
-            owner ? `Detach ${credential.service}` : null,
-            () => void detachCredential(persona, credential, reload),
-          ),
-        )}
-      </div>`
-    : emptyTpl("None attached.");
-  return sectionTpl(
-    "Credentials",
-    owner ? rowAction("Attach", Plus, () => void openCredentialPicker(persona, reload)) : nothing,
-    body,
-    `Everyone who can chat with ${persona.name} uses attached credentials through it, but never sees them.`,
-  );
-}
-
 function channelsSection(persona: PersonaDetail): TemplateResult {
   const owner = canSharePersona(persona.role);
   const channels = persona.access.filter((grant) => isSharedScopeId(grant.scopeId));
@@ -327,22 +304,6 @@ async function removeGrantee(persona: PersonaDetail, grant: PersonaGrant): Promi
   else await md().openPersona(persona.id, `Removed ${label}.`);
 }
 
-async function detachCredential(
-  persona: PersonaDetail,
-  credential: PersonaDetail["credentials"][number],
-  reload: (flash: string) => void,
-): Promise<void> {
-  if (!window.confirm(`Detach ${credential.service} from ${persona.name}?`)) return;
-  try {
-    await api(`/api/personas/${encodeURIComponent(persona.id)}/credentials/${encodeURIComponent(credential.grantId)}`, {
-      method: "DELETE",
-    });
-    reload(`Detached ${credential.service}.`);
-  } catch (e) {
-    showActionError(errMessage(e, "Couldn't detach that credential."));
-  }
-}
-
 function showActionError(message: string): void {
   md().setActionError(message);
 }
@@ -420,7 +381,6 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
   };
   const editable = canEditPersona(persona.role);
   const canManageSlack = persona.role === "owner" || can("admin") || can("owner");
-  const reload = (message: Flash): void => void md().openPersona(persona.id, message);
 
   let dismissColors: (() => void) | null = null;
   const closeColors = (): void => {
@@ -669,7 +629,7 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
             ${editable ? contextModelSection(`persona:${persona.id}`) : nothing}
             ${contextSecretsSection(`persona:${persona.id}`, draw)}
             ${canManageSlack ? personaSlackSection(persona.id, draw, (done, warning) => md().iconNotice(done, persona, warning)) : nothing}
-            ${skillsSection(persona)} ${cronsSection(persona)} ${credentialsSection(persona, reload)}
+            ${skillsSection(persona)} ${cronsSection(persona)}
           </div>
         </div>
         ${

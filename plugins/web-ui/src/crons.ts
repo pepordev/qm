@@ -524,12 +524,11 @@ function openCron(c: CronView, opts: { push?: boolean; refreshRuns?: boolean } =
                   <div>
                     ${Object.entries(c.env).map(
                       ([key, slug]) =>
-                        html`<div class="cron-when-main">
-                          <code>${key}</code> ← ${slug ?? "dropped from the project"}
-                        </div>`,
+                        html`<div class="cron-when-main"><code>${key}</code> ← ${slug ?? "dropped"}</div>`,
                     )}
                     <div class="cron-when-sub">
-                      On top of its project's secrets. Its runs get no other organization credential.
+                      Overrides its bot's or channel's secrets per variable. Its runs get no other organization
+                      credential.
                     </div>
                   </div>
                 </div>`,

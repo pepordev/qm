@@ -1,16 +1,14 @@
 import { html, nothing, render, type TemplateResult } from "lit";
 import { live } from "lit/directives/live.js";
-import { AlertTriangle, Hash, KeyRound, Lock, Search, X } from "lucide";
+import { AlertTriangle, Hash, Lock, Search, X } from "lucide";
 import { errMessage } from "../../chassis/src/errors";
 import { api, ApiError } from "./core-bridge";
 import { icon } from "./icons";
 import { menuSelect } from "./ui";
 import { scopeAvatarTpl } from "./people-results";
-import { appState } from "./shell-state";
 import {
   personaRoleMenuOptions,
   ROLE_LABELS,
-  type OwnCredential,
   type PersonaAccessInput,
   type PersonaDetail,
   type PersonaRole,
@@ -87,130 +85,6 @@ export function exposureConfirmTpl(
       <button class="btn primary" type="button" ?disabled=${busy} @click=${onConfirm}>${confirmLabel}</button>
     </div>
   </div>`;
-}
-
-export async function openCredentialPicker(persona: PersonaDetail, reload: (flash: string) => void): Promise<void> {
-  const opener = document.activeElement as HTMLElement | null;
-  const dialog = document.createElement("dialog");
-  dialog.className = "project-dialog bot-pick";
-  dialog.setAttribute("aria-labelledby", "bot-pick-heading");
-  document.body.append(dialog);
-  let credentials: OwnCredential[] | null = null;
-  let query = "";
-  let error = "";
-  let busyNow = false;
-  let pendingConfirm: { credential: OwnCredential; message: string } | null = null;
-  const close = () => {
-    dialog.close();
-    dialog.remove();
-    if (opener?.isConnected) opener.focus();
-  };
-  dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    if (!busyNow) close();
-  });
-  dialog.addEventListener("click", (event) => {
-    if (event.target === dialog && !busyNow) close();
-  });
-  const attached = new Set(persona.credentials.filter((c) => c.ownerId === appState.me?.user).map((c) => c.service));
-  const attach = async (credential: OwnCredential, confirmed = false) => {
-    if (busyNow) return;
-    busyNow = true;
-    error = "";
-    draw();
-    try {
-      await api(`/api/personas/${encodeURIComponent(persona.id)}/credentials`, {
-        method: "POST",
-        body: JSON.stringify({
-          credentialId: credential.id,
-          ...(confirmed ? { confirmPublicCredentialAccess: true } : {}),
-        }),
-      });
-      close();
-      reload(`Attached ${credential.service}.`);
-    } catch (e) {
-      const warning = credentialExposureMessage(e);
-      if (warning) pendingConfirm = { credential, message: warning };
-      else error = errMessage(e, "Couldn't attach that credential.");
-      busyNow = false;
-      if (dialog.isConnected) draw();
-    }
-  };
-  const rows = (): TemplateResult | TemplateResult[] => {
-    if (credentials === null) return html`<p class="bot-pick-empty" role="status">Loading…</p>`;
-    const term = query.trim().toLowerCase();
-    const shown = credentials.filter((c) => `${c.service} ${c.accountLabel ?? ""}`.toLowerCase().includes(term));
-    if (!shown.length)
-      return html`<p class="bot-pick-empty">
-        ${credentials.length ? "No matches." : "You have no saved credentials yet."}
-      </p>`;
-    return shown.map((credential) => {
-      const done = attached.has(credential.service);
-      return html`<button
-        class="bot-pick-row"
-        type="button"
-        ?disabled=${busyNow || done}
-        @click=${() => void attach(credential)}
-      >
-        <span class="bot-pick-glyph">${icon(KeyRound, 15)}</span>
-        <span class="bot-pick-text"
-          ><span class="bot-pick-name" dir="auto">${credential.service}</span
-          >${credential.accountLabel ? html`<span class="bot-pick-meta" dir="auto">${credential.accountLabel}</span>` : nothing}</span
-        >
-        <span class="bot-pick-cta">${done ? "Attached" : "Attach"}</span>
-      </button>`;
-    });
-  };
-  const draw = () =>
-    render(
-      html`<div class="bot-pick-head">
-          <h2 id="bot-pick-heading">Attach a credential</h2>
-          <button class="chip-x" type="button" aria-label="Close" @click=${close}>${icon(X, 16)}</button>
-        </div>
-        <label class="bot-pick-search">
-          ${icon(Search, 15)}
-          <input
-            type="text"
-            autocomplete="off"
-            aria-label="Search credentials"
-            placeholder="Search your credentials"
-            .value=${live(query)}
-            @input=${(e: Event) => {
-              query = (e.currentTarget as HTMLInputElement).value;
-              draw();
-            }}
-          />
-        </label>
-        ${
-          pendingConfirm
-            ? exposureConfirmTpl(
-                pendingConfirm.message,
-                busyNow,
-                "Attach anyway",
-                () => void attach(pendingConfirm!.credential, true),
-                () => {
-                  pendingConfirm = null;
-                  draw();
-                },
-              )
-            : nothing
-        }
-        <div class="bot-pick-list">${rows()}</div>
-        ${error ? html`<p class="composer-error" role="alert">${error}</p>` : nothing}
-        <p class="bot-pick-foot">${persona.name} uses it when it runs. You can detach it any time.</p>`,
-      dialog,
-    );
-  draw();
-  dialog.showModal();
-  dialog.querySelector<HTMLInputElement>("input")?.focus();
-  try {
-    const overview = await api<{ credentials?: OwnCredential[] }>("/api/keychain/overview");
-    credentials = (overview.credentials ?? []).slice().sort((a, b) => a.service.localeCompare(b.service));
-  } catch (e) {
-    credentials = [];
-    error = errMessage(e, "Couldn't load your credentials.");
-  }
-  if (dialog.isConnected) draw();
 }
 
 export interface ChannelMatch {

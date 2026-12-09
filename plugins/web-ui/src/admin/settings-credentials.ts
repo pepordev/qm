@@ -574,7 +574,7 @@ function pickerRows() {
   }${channels.length > 15 ? html`<div class="sc-picker-more">${"…" + (channels.length - 15) + " more channels — keep typing"}</div>` : null}${
     bots.length
       ? html`<div class="sc-picker-group">Bots</div>
-          ${bots.map((p) => item("persona:" + p.id, p.name + " (bot)", false))}`
+          ${bots.map((p) => item("persona:" + p.id, p.name + " (bot — only where mapped)", false))}`
       : null
   }`;
 }

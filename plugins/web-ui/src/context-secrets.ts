@@ -138,9 +138,12 @@ export function contextSecretsSection(scope: string, redraw: () => void): Templa
           : nothing
       }
       <p class="context-hint">
-        ${bot ? "Every conversation wearing this bot, and every scheduled task and webhook it owns," : "Every conversation, scheduled task and webhook in this channel"}
-        gets these organization secrets as env vars, while they're shared with it. Only organization admins can change
-        them.
+        ${
+          bot
+            ? "The secrets this bot uses, as env vars, while they're shared with it: its scheduled tasks and webhooks get them unless they map or drop the variable themselves, and people talking to the bot get them unless they hold a personal credential for the same variable. Secrets shared with the bot but not mapped here or by a job are never used."
+            : "Every conversation, scheduled task and webhook in this channel gets these organization secrets as env vars, while they're shared with it."
+        }
+        Only organization admins can change them.
       </p>
       ${secretsState.error ? html`<div class="project-member-status error" aria-live="polite">${secretsState.error}</div>` : nothing}
     </section>

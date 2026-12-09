@@ -21,7 +21,7 @@ import { entitledOrgWide, entitledScopes } from "../../resolution/context-filter
 import { isOpenScopeMember } from "../../resolution/sharing-access.ts";
 import type { IsCurrentSharedScopeMember } from "../../resolution/scope-membership.ts";
 import type { CommandCredential } from "../../tools/primitives.ts";
-import { personalScope, type ScopeId, type SecretEnv } from "../../types.ts";
+import { botGrantsUsable, isSystemActor, personalScope, type ScopeId, type SecretEnv } from "../../types.ts";
 import { effectiveSecretEnv } from "../../credentials/secret-env.ts";
 import type { OrchestratorDeps, OrchestratorInput } from "./types.ts";
 import type { Tenant } from "../../tenants/context.ts";
@@ -511,23 +511,36 @@ export async function loadServiceCredentialGrants(turn: {
   resolution: CredentialCatalogTurn["resolution"];
   strictReadOnly: boolean;
   jobEnv: SecretEnv | undefined;
+  botPersona?: ScopeId;
+  botRuns?: boolean;
+  personalEnvKeys?: ReadonlySet<string>;
   externalAllowed: (slug: string) => boolean;
 }) {
-  const { tenant, deps, conversation, scopeId, resolution, strictReadOnly, jobEnv, externalAllowed } = turn;
-  const wornBot = resolution.personaScopeId && resolution.personaScopeId !== scopeId ? resolution.personaScopeId : null;
+  const { tenant, deps, conversation, scopeId, resolution, strictReadOnly, jobEnv, botPersona, externalAllowed } = turn;
+  const personalEnvKeys = turn.personalEnvKeys ?? new Set<string>();
   const [orgServiceCreds, ownEnv, botEnv] = await Promise.all([
     !strictReadOnly && deps.serviceCreds ? deps.serviceCreds.listServiceCredentials(resolution.orgScopeId) : [],
-    strictReadOnly ? null : deps.config.getSecretEnvDurable(scopeId),
-    strictReadOnly || !wornBot ? null : deps.config.getSecretEnvDurable(wornBot),
+    strictReadOnly || !botGrantsUsable(scopeId, botPersona) ? null : deps.config.getSecretEnvDurable(scopeId),
+    strictReadOnly || !botPersona || botPersona === scopeId ? null : deps.config.getSecretEnvDurable(botPersona),
   ]);
-  const scopeEnv = botEnv || ownEnv ? { ...botEnv, ...ownEnv } : null;
+  const botMapping = botPersona === scopeId ? ownEnv : botEnv;
+  const channelMapping = botPersona === scopeId ? null : ownEnv;
+  const botDefaults = botMapping
+    ? Object.fromEntries(Object.entries(botMapping).filter(([key]) => !personalEnvKeys.has(key)))
+    : null;
+  const scopeEnv = botDefaults || channelMapping ? { ...botDefaults, ...channelMapping } : null;
   const secretEnv = effectiveSecretEnv(scopeEnv, jobEnv);
   const secretSlugs = new Set(Object.values(secretEnv));
+  const botChosen = new Set(
+    Object.entries(secretEnv)
+      .filter(([key, slug]) => turn.botRuns || botDefaults?.[key] === slug)
+      .map(([, slug]) => slug),
+  );
   const secretsOnly = jobEnv !== undefined && secretSlugs.size > 0;
   const serviceAllowed = (slug: string): boolean => externalAllowed(slug) && (!secretsOnly || secretSlugs.has(slug));
   const entitled: ReturnType<typeof entitledScopes> = (...member) => [
     ...entitledScopes(false)(...member),
-    ...(resolution.personaScopeId ? [resolution.personaScopeId] : []),
+    ...(botPersona ? [botPersona] : []),
   ];
   const aclGrantedServiceCredSlugs = async (): Promise<ServiceCredGrants> => {
     const granted: ServiceCredGrants = new Map();
@@ -539,8 +552,10 @@ export async function loadServiceCredentialGrants(turn: {
       resolution.orgScopeId,
       entitled,
     )) {
+      if (!botGrantsUsable(g.granteeScopeId, botPersona)) continue;
       const slug = parseRef(g.ref).id;
-      const worn = g.granteeScopeId === resolution.personaScopeId ? g.granteeScopeId : undefined;
+      if (g.granteeScopeId.startsWith("persona:") && !botChosen.has(slug)) continue;
+      const worn = botPersona && g.granteeScopeId === botPersona ? g.granteeScopeId : undefined;
       granted.set(slug, granted.get(slug) ?? worn);
     }
     return granted;
@@ -570,6 +585,30 @@ export async function loadServiceCredentialGrants(turn: {
     secretsOnly,
     serviceAllowed,
   };
+}
+
+export function usableBotPersona(
+  persona: ScopeId | undefined,
+  actingBot: ScopeId | undefined,
+  actorId: string,
+  botActor: boolean,
+): ScopeId | undefined {
+  if (!persona?.startsWith("persona:")) return undefined;
+  if (actingBot) return persona === actingBot ? persona : undefined;
+  return isSystemActor(actorId) || botActor ? undefined : persona;
+}
+
+export async function ownEnvKeys(
+  keychain: Pick<Keychain, "listByOwner"> | undefined,
+  actorId: string,
+): Promise<Set<string>> {
+  const keys = new Set<string>();
+  for (const credential of (await keychain?.listByOwner(actorId).catch(() => [])) ?? []) {
+    if (credential.kind === "broker" || isBackendCredential(credential)) continue;
+    if (credential.envKey) keys.add(credential.envKey);
+    for (const field of credential.fields ?? []) keys.add(field.envKey);
+  }
+  return keys;
 }
 
 export function unavailableSecrets(
