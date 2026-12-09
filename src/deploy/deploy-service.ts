@@ -65,7 +65,10 @@ export interface DeployInput extends RedeployInput {
 }
 
 export type Reach =
-  { status: "ok"; id: string; endpoint: DeployEndpoint } | { status: "denied" } | { status: "not_found" };
+  | { status: "ok"; id: string; endpoint: DeployEndpoint }
+  | { status: "denied" }
+  | { status: "not_found" }
+  | { status: "waking"; name?: string };
 
 type PublishedAppWithLiveEdit = PublishedApp & { liveEdit?: LiveEditSaved };
 
@@ -119,6 +122,7 @@ export type SigningAppActor = AppActor & { signOff: (summary: string) => Promise
 
 export interface ReachOptions {
   bypassAcl?: boolean;
+  wake?: boolean;
 }
 
 export interface DeployService {
@@ -368,6 +372,33 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     await deps.deployStore.setEndpoint(id, endpoint);
     await deps.deployStore.setStatus(id, "running");
     await deps.deployStore.setAppliedVersion(id, version, placedCommit);
+  };
+
+  const WAKE_RETRY_MS = 60_000;
+  const wakes = new Map<string, Promise<void>>();
+  const wakeFailedAt = new Map<string, number>();
+  const wakeStopped = (id: string): void => {
+    if (wakes.has(id)) return;
+    const failedAt = wakeFailedAt.get(id);
+    if (failedAt !== undefined && Date.now() - failedAt < WAKE_RETRY_MS) return;
+    const run = withDeployLock(id, async () => {
+      const cur = await deps.deployStore.get(id);
+      if (!cur || cur.status !== "stopped") return;
+      const v = currentVersionOf(cur);
+      if (!v) return;
+      await deps.deployStore.touch(id, Date.now());
+      const placed = (await liveEdits.runningVersion(cur)) ?? v;
+      const endpoint = await applyVersion(id, placed);
+      await markVersionRunning(id, v.version, endpoint, placed.commit);
+      await deps.deployStore.touch(id, Date.now());
+      wakeFailedAt.delete(id);
+    })
+      .catch((e) => {
+        wakeFailedAt.set(id, Date.now());
+        reportFailure("deploy: wake idle-stopped app", e, `deployment=${id}`);
+      })
+      .finally(() => wakes.delete(id));
+    wakes.set(id, run);
   };
 
   const liveEdits = createLiveEdits({
@@ -897,6 +928,11 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
 
     async reachApp(idOrName, principalId, opts = {}): Promise<Reach> {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+      if (d?.status === "stopped" && opts.wake !== false && currentVersionOf(d)) {
+        if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
+        wakeStopped(d.id);
+        return { status: "waking", name: d.displayName || d.name || d.id };
+      }
       if (!d || d.status !== "running" || d.endpoint == null) return { status: "not_found" };
       if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
       const endpoint = await liveEndpoint(d);

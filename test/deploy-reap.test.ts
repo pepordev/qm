@@ -87,3 +87,58 @@ test("unmanaged provider: an always-on app is never reaped", async () => {
   assert.equal(stopped, 0);
   assert.equal((await deployStore.get(d.id))!.status, "running");
 });
+
+async function settle(check: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail("wake did not finish");
+}
+
+test("pdev: a request to an idle-stopped app wakes it (waking, then running again)", async () => {
+  const { deploy, deployStore } = svc(false);
+  const d = await deploy.deploy({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "x",
+    files: [],
+  });
+  assert.equal(await deploy.reapIdleApps(60_000, future), 1);
+
+  const waking = await deploy.reachApp(d.id, "U1", { bypassAcl: true });
+  assert.equal(waking.status, "waking");
+  assert.ok(waking.status === "waking" && waking.name);
+  await settle(async () => (await deployStore.get(d.id))!.status === "running");
+  assert.deepEqual((await deployStore.get(d.id))!.endpoint, { host: "127.0.0.1", port: 5000 });
+  const reach = await deploy.reachApp(d.id, "U1", { bypassAcl: true });
+  assert.equal(reach.status, "ok");
+  assert.equal(await deploy.reapIdleApps(60_000), 0);
+});
+
+test("pdev: wake: false keeps the upstream not_found for stopped apps", async () => {
+  const { deploy } = svc(false);
+  const d = await deploy.deploy({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "x",
+    files: [],
+  });
+  await deploy.reapIdleApps(60_000, future);
+  assert.deepEqual(await deploy.reachApp(d.id, "U1", { bypassAcl: true, wake: false }), {
+    status: "not_found",
+  });
+});
+
+test("pdev: a stranger cannot wake an app they cannot reach", async () => {
+  const { deploy, deployStore } = svc(false);
+  const d = await deploy.deploy({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "x",
+    files: [],
+  });
+  await deploy.reapIdleApps(60_000, future);
+  assert.deepEqual(await deploy.reachApp(d.id, "U2"), { status: "denied" });
+  assert.equal((await deployStore.get(d.id))!.status, "stopped");
+});
