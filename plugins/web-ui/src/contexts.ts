@@ -3,7 +3,7 @@ import { isSharedChatScope } from "../../chassis/src/shared-chat-scope";
 import { previewFile } from "./file-open.ts";
 import { sharedScopeGlyph } from "./people-results";
 import { html, nothing, render, type TemplateResult } from "lit";
-import { ArrowLeft, Boxes, Hash, Lock, MessageSquare, Plus, Search, User, Users, type IconNode } from "lucide";
+import { ArrowLeft, Bot, Boxes, Hash, Lock, MessageSquare, Plus, Search, User, Users, type IconNode } from "lucide";
 import {
   api,
   isSharedScopeId,
@@ -22,6 +22,7 @@ import { actionSnippet, fieldSelect, formatBytes, menuSelect, relTime } from "./
 import { chatSurfaceMark } from "./surface-mark";
 import { icon } from "./icons";
 import { appState, replacePanePreservingFocus, switchView, syncUrlFromState } from "./shell";
+import { personasState } from "./shell-state";
 import { groupDmTitle, loadScopeSessions, openSession, refreshSessions, sessionsState, startNewChat } from "./sessions";
 import { activityOf, sidebarSessions, surfaceOf } from "./session-list";
 import type { WebhookView } from "./webhooks";
@@ -209,6 +210,10 @@ function metaForScope(scopeId: string | null, fallbackName?: string | null): { t
   if (shared) return { title: shared, glyph: sharedScopeGlyph(scopeId) };
   if (scopeId?.startsWith("personal:") && scopeId !== personalScopeId())
     return { title: "Shared personal space", glyph: User };
+  if (scopeId?.startsWith("persona:")) {
+    const bot = personasState.list.find((p) => `persona:${p.id}` === scopeId);
+    return { title: bot ? `${bot.name} (bot)` : fallbackName?.trim() || "Bot", glyph: Bot };
+  }
   return { title: fallbackName?.trim() || "Personal", glyph: User };
 }
 

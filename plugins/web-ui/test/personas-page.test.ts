@@ -435,6 +435,7 @@ test("a reader sees each part of the persona with nothing to add or remove", asy
   assert.deepEqual(sections(main), {
     Skills: { actions: [], items: [] },
     Crons: { actions: ["New cron"], items: [] },
+    Webhooks: { actions: ["New webhook"], items: [] },
     "Channels and groups": { actions: [], items: ["#design"] },
     "Who has access": { actions: [], items: ["You"] },
   });

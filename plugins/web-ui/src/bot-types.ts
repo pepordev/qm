@@ -38,6 +38,7 @@ export interface PersonaDetail extends PersonaView {
   access: PersonaGrant[];
   credentials: Array<{ grantId: string; service: string; ownerId: string }>;
   skills?: Array<{ id: string; name: string; description: string }>;
+  webhooks?: Array<{ id: string; title?: string; action: string; enabled: boolean; lastFiredAt?: number }>;
 }
 
 export type Flash = string | TemplateResult;

@@ -2049,3 +2049,40 @@ test("persona triggers allow visible delivery and refuse hidden destinations wit
     ["C_VIS", "C_VIS"],
   );
 });
+
+test("persona detail lists the bot's own webhooks, not personal ones", async () => {
+  const { built, personas } = setup();
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  const home = scopeId("persona", ada.id);
+  const verification = { scheme: "token", secret: "s3cret" } as const;
+  const botHook = await built.app.createWebhook({
+    ownerScopeId: home,
+    owner: ALICE,
+    createdBy: ALICE,
+    title: "Bot triage",
+    action: "triage",
+    verification,
+  });
+  await built.app.createWebhook({
+    ownerScopeId: scopeId("personal", ALICE),
+    owner: ALICE,
+    createdBy: ALICE,
+    action: "mine",
+    verification,
+  });
+  const server = createInsecureTestServer(built.app, testCore(built));
+  server.listen(0);
+  try {
+    const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+    const r = await fetch(`${base}/v1/personas/${ada.id}?principalId=${ALICE}`);
+    const { persona } = (await r.json()) as {
+      persona: { webhooks: Array<{ id: string; title?: string; enabled: boolean; verification?: unknown }> };
+    };
+    assert.deepEqual(
+      persona.webhooks.map((w) => [w.id, w.title, w.enabled, "verification" in w]),
+      [[botHook.id, "Bot triage", true, false]],
+    );
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

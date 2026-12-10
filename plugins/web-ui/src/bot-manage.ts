@@ -17,6 +17,7 @@ import { scopeGlyph } from "./contexts";
 import { disambiguateScopeLabels, scopeIdentity } from "./share-dialog";
 import { cronScheduleSummary } from "./cron-format";
 import { appState, can } from "./shell-state";
+import { actionSnippet, relTime } from "./ui";
 import {
   canEditPersona,
   canSharePersona,
@@ -50,6 +51,7 @@ export interface ManageDeps {
   forkPersona: (persona: PersonaView) => void;
   openSkill: (skillId: string) => void;
   openCron: (cronId: string) => void;
+  openWebhook: (webhookId: string) => void;
   backToList: () => void;
   iconNotice: (done: string, persona: PersonaView, warning?: string) => Flash;
   setNotice: (msg: string) => void;
@@ -164,6 +166,34 @@ function skillsSection(persona: PersonaDetail): TemplateResult {
       </div>`
     : emptyTpl("No skills yet.");
   return sectionTpl("Skills", actions, body);
+}
+
+function webhooksSection(persona: PersonaDetail): TemplateResult {
+  const body = persona.webhooks?.length
+    ? html`<div class="persona-skill-list">
+        ${persona.webhooks.map(
+          (webhook) =>
+            html`<button class="persona-skill" type="button" @click=${() => md().openWebhook(webhook.id)}>
+              <span class="persona-skill-name" dir="auto"
+                >${webhook.title?.trim() || actionSnippet(webhook.action)}</span
+              >
+              <span class="persona-skill-description hint"
+                >${webhook.enabled ? "enabled" : "disabled"}${webhook.lastFiredAt ? ` · last fired ${relTime(webhook.lastFiredAt)}` : ""}</span
+              >
+            </button>`,
+        )}
+      </div>`
+    : emptyTpl("No webhooks yet.");
+  return sectionTpl(
+    "Webhooks",
+    rowAction(
+      "New webhook",
+      Plus,
+      () => void askPersona(persona, `Let's add a new webhook to the Bot ${persona.name}`),
+    ),
+    body,
+    `A webhook set up in a chat with ${persona.name} runs as ${persona.name}.`,
+  );
 }
 
 function cronsSection(persona: PersonaDetail): TemplateResult {
@@ -629,7 +659,7 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
             ${editable ? contextModelSection(`persona:${persona.id}`) : nothing}
             ${contextSecretsSection(`persona:${persona.id}`, draw)}
             ${canManageSlack ? personaSlackSection(persona.id, draw, (done, warning) => md().iconNotice(done, persona, warning)) : nothing}
-            ${skillsSection(persona)} ${cronsSection(persona)}
+            ${skillsSection(persona)} ${cronsSection(persona)} ${webhooksSection(persona)}
           </div>
         </div>
         ${
