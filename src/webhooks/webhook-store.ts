@@ -57,6 +57,7 @@ export interface WebhookStore {
   list(): Promise<Webhook[]>;
   ownedBy(scopeId: string): Promise<Webhook[]>;
   setEnabled(id: string, enabled: boolean): Promise<void>;
+  delete(id: string): Promise<void>;
   update(id: string, patch: WebhookPatch): Promise<Webhook | null>;
   recordFire(id: string, info: { at: number; deliveryId?: string; error?: string }): Promise<void>;
 }
@@ -151,6 +152,10 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
     ownedBy: (scopeId) => ownedBy(backing, scopeId),
     setEnabled(id, enabled) {
       return setTriggerEnabled(backing, id, enabled);
+    },
+    async delete(id) {
+      await backing.delete(id);
+      await history.delete(id);
     },
     update(id, patch) {
       return backing.merge(id, {

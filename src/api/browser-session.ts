@@ -192,6 +192,7 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["POST /api/webhooks/:id/update", "/v1/webhooks/:id/update"],
   ["POST /api/webhooks/:id/disable", "/v1/webhooks/:id/disable"],
   ["POST /api/webhooks/:id/enable", "/v1/webhooks/:id/enable"],
+  ["DELETE /api/webhooks/:id", "/v1/webhooks/:id"],
   ["POST /api/blobs", "/v1/web/blobs"],
   ["POST /api/files/upload", "/v1/files/upload"],
   ["GET /api/inbox", "/v1/inbox"],

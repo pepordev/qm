@@ -225,6 +225,8 @@ the CSS media queries, the composer, and the split canvas.
     source-auth list is operator-wide; secrets are already elided by the core).
   - `POST /api/webhooks/:id/disable` → ownership is **verified here first** (core's operator
     disable has no ownership check), mirroring the run-ownership gate, then proxied.
+  - `DELETE /api/webhooks/:id` → core `DELETE /v1/webhooks/:id`; same permission as disable,
+    removes the webhook and its delivery history (the Delete button on a webhook page).
     The inbound ingress (`POST /v1/webhooks/incoming/:id`) is served by the **core** receiver,
     reached in prod through the **portal**'s one unauthenticated passthrough (the core is not
     publicly exposed); senders sign with their own per-webhook secret, which is the auth on that
