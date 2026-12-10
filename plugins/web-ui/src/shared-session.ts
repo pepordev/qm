@@ -1,6 +1,9 @@
 import "./model-picker.css";
 import "./tooltip.css";
 import "./shell.css";
+import "@fontsource-variable/open-sans/wght.css";
+import "@fontsource-variable/roboto-condensed/wght.css";
+import "./enreach-theme.css";
 import "@mariozechner/mini-lit/dist/ThemeToggle.js";
 import { html, render } from "lit";
 import { Lock, ArrowUpRight, Check, ChevronDown, Copy, File } from "lucide";

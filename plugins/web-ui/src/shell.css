@@ -3241,7 +3241,7 @@ qm-markdown .tok-in {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #2f81f7;
+  background: var(--working-dot, #2f81f7);
   box-shadow: 0 0 0 2px var(--background);
   opacity: 0;
   transform: scale(0.5);
@@ -9012,7 +9012,7 @@ h3.ambient-field-label {
 }
 :root.dark .src-gmail .inbox-item-glyph,
 .dark .src-gmail .inbox-item-glyph {
-  color: oklch(0.8 0.07 250);
+  color: var(--mention);
 }
 .inbox-item-main {
   flex: 1;

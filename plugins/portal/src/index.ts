@@ -142,7 +142,7 @@ const API_ALLOWED_ORIGINS = parseAllowedOrigins(process.env.PORTAL_API_ALLOWED_O
 const LOCAL_AUTH_BYPASS_REQUESTED = process.env.PORTAL_LOCAL_AUTH_BYPASS === "1";
 const LOCAL_AUTH_BYPASS = LOCAL_AUTH_BYPASS_REQUESTED && !IS_PROD && isLoopbackUrl(PUBLIC_URL);
 const LOCAL_AUTH_PRINCIPAL = process.env.PORTAL_DEV_PRINCIPAL || process.env.USER || "dev-admin";
-const NEUTRAL_ACCENT = "#4f46e5";
+const NEUTRAL_ACCENT = "#58099d";
 const surfaceConfigs = createSurfaceConfigs(NEUTRAL_ACCENT, async (tenant, sub) => {
   const path = withSourceAuthNonce("/v1/surface-config", CORE_SIGNING_SECRET);
   const r = await fetch(`${CORE}${path}`, {

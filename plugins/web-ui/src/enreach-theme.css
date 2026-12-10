@@ -1,0 +1,54 @@
+@import "./enreach-tokens.css";
+
+:root {
+  --app-font: "Open Sans Variable", var(--font-family-ui);
+  --brand-font: "Roboto Condensed Variable", var(--font-family-brand);
+  --font-sans: var(--app-font);
+  --radius-sm: var(--border-radius-static);
+  --radius-md: var(--border-radius-static);
+  --radius-lg: var(--border-radius-large);
+
+  --background: rgb(var(--surface-color-base));
+  --foreground: rgb(var(--font-color-onlight-default));
+  --card: rgb(var(--surface-color-contrast));
+  --card-foreground: var(--foreground);
+  --popover: rgb(var(--surface-color-popover));
+  --popover-foreground: var(--foreground);
+  --primary: rgb(var(--color-brand-main));
+  --primary-foreground: rgb(var(--font-color-ondark-default));
+  --secondary: rgb(var(--color-neutral-100));
+  --secondary-foreground: var(--foreground);
+  --muted: rgb(var(--color-neutral-100));
+  --muted-foreground: rgb(var(--color-neutral-700));
+  --accent: rgb(var(--color-brand-50));
+  --accent-foreground: rgb(var(--color-brand-700));
+  --destructive: rgb(var(--system-color-error-border));
+  --destructive-foreground: rgb(var(--font-color-ondark-default));
+  --border: rgb(var(--color-neutral-200));
+  --input: rgb(var(--color-neutral-200));
+  --ring: rgb(var(--system-color-focus));
+
+  --sidebar: rgb(var(--surface-color-dark));
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: rgb(var(--color-brand-100));
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+
+  --cta: var(--primary);
+  --cta-hover: rgb(var(--color-brand-700));
+  --cta-foreground: var(--primary-foreground);
+  --brand-accent: rgb(var(--color-brand-exact));
+  --ultrafast-accent: rgb(var(--color-accent-main));
+  --working-dot: rgb(var(--color-brand-main));
+  --markdown-link: rgb(var(--color-brand-700));
+  --mention: rgb(var(--color-brand-700));
+  --mention-active: rgb(var(--color-brand-800));
+  --mention-bg: color-mix(in srgb, rgb(var(--color-brand-main)) 12%, transparent);
+  --mention-bg-hover: color-mix(in srgb, rgb(var(--color-brand-main)) 22%, transparent);
+  --selection: color-mix(in srgb, rgb(var(--color-brand-main)) 28%, transparent);
+  --success: rgb(var(--system-color-success-border));
+  --warning: rgb(var(--system-color-warning-border));
+}
