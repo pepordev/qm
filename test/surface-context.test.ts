@@ -176,6 +176,73 @@ describe("surface-context pulls", async () => {
     assert.equal(((await bad.json()) as any).error, "invalid_thread_ts");
   });
 
+  describe("a bot-owned job run reading a thread of its own home channel", () => {
+    const BOT = "system:persona:p-teammate";
+    const botCap = (overrides: Record<string, unknown> = {}) =>
+      cap({
+        actorId: BOT,
+        scopeId: "persona:p-teammate",
+        audienceScopeId: undefined,
+        destination: { type: "slack", target: "C9" },
+        internalAudience: false,
+        botActor: true,
+        origin: "cron",
+        ...liveRunBinding(BOT),
+        ...overrides,
+      });
+
+    it("reads the thread in the channel the job posts to, without an all-internal conversation", async () => {
+      for (const origin of ["cron", "webhook"]) {
+        const asking = post(
+          "/v1/surface-context",
+          { channel: "C9", threadTs: "1712.0042" },
+          { "x-agent-capability": await botCap({ origin }) },
+        );
+        const query = await fulfillNext(() => ({ messages: [{ ts: "1712.0042", name: "Teammate", text: "q" }] }));
+        assert.equal(query.channelId, "C9");
+        assert.equal(query.threadTs, "1712.0042");
+        const res = await asking;
+        assert.equal(res.status, 200, origin);
+      }
+      const implicit = post("/v1/surface-context", { threadTs: "1712.0042" }, { "x-agent-capability": await botCap() });
+      assert.equal((await fulfillNext(() => ({ messages: [] }))).channelId, "C9");
+      assert.equal((await implicit).status, 200);
+    });
+
+    it("keeps refusing other channels, reads without threadTs, other origins and non-bot actors", async () => {
+      const other = await post(
+        "/v1/surface-context",
+        { channel: "#eng", threadTs: "1712.0042" },
+        { "x-agent-capability": await botCap() },
+      );
+      assert.equal(((await other.json()) as any).error, "internal_audience_required");
+      const noThread = await post("/v1/surface-context", { channel: "C9" }, { "x-agent-capability": await botCap() });
+      assert.equal(((await noThread.json()) as any).error, "internal_audience_required");
+      const conversation = await post(
+        "/v1/surface-context",
+        { channel: "C9", threadTs: "1712.0042" },
+        { "x-agent-capability": await botCap({ origin: "conversation" }) },
+      );
+      assert.equal(((await conversation.json()) as any).error, "internal_audience_required");
+      const person = await post(
+        "/v1/surface-context",
+        { channel: "#eng", threadTs: "1712.0042" },
+        { "x-agent-capability": await cap({ internalAudience: false, origin: "cron" }) },
+      );
+      assert.equal(((await person.json()) as any).error, "internal_audience_required");
+    });
+
+    it("refuses when the job's home channel is externally shared", async () => {
+      const res = await post(
+        "/v1/surface-context",
+        { threadTs: "1712.0042" },
+        { "x-agent-capability": await botCap({ destination: { type: "slack", target: "C0EXTPUB1" } }) },
+      );
+      assert.notEqual(res.status, 200);
+      assert.equal(((await res.json()) as any).error, "external_channel");
+    });
+  });
+
   it("only capabilities carrying a person's authority supply the original requester target, ignoring body overrides", async () => {
     for (const path of ["/v1/surface-context", "/v1/surface-file"]) {
       for (const personAuthority of [true, false]) {

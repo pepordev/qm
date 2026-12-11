@@ -18,6 +18,7 @@ import { sendJson } from "../http.ts";
 import { isObj } from "./shared.ts";
 import { tenantOf, type ApiCtx, type BaseCtx, type Route } from "./route.ts";
 import { sleep } from "../../util/async.ts";
+import { botActingScope } from "../../types.ts";
 
 import { awaitContextOutcome, SURFACE_FILE_WAIT_MS } from "../surface-context-puller.ts";
 
@@ -62,6 +63,36 @@ async function rejectSurfaceChannelVerdict(
   }
   await notVisible(ctx, actorId, label);
   return null;
+}
+
+const SLACK_CHANNEL_ID = /^[CG][A-Z0-9-]+$/;
+
+function jobRunHomeChannel(cap: CapabilityClaims): string | undefined {
+  if (!botActingScope(cap.actorId)) return undefined;
+  if (cap.origin !== "cron" && cap.origin !== "webhook") return undefined;
+  const dest = cap.destination;
+  if (dest?.type !== "slack" || !dest.target) return undefined;
+  const channelId = dest.target.split(":")[0] ?? "";
+  return SLACK_CHANNEL_ID.test(channelId) ? channelId : undefined;
+}
+
+async function resolveJobHomeThread(
+  ctx: ApiCtx,
+  b: Record<string, unknown>,
+  threadTs: string | undefined,
+): Promise<{ source: string; target: Pick<SurfaceContextQuery, "channelId">; jobHome: true } | null | undefined> {
+  if (!threadTs) return undefined;
+  const home = jobRunHomeChannel(ctx.capability!);
+  if (!home) return undefined;
+  const ref = typeof b.channel === "string" ? b.channel.trim().replace(/^#/, "") : "";
+  if (ref && ref !== home) return undefined;
+  const r = await ctx.app.resolveChannel(home);
+  if (r.kind !== "one" || r.channel.channelId !== home) {
+    sendJson(ctx.res, 404, { error: "channel_not_found", message: "this job's channel isn't one I'm in" });
+    return null;
+  }
+  if (r.channel.isExternal) return rejectExternalChannel(ctx.res);
+  return { source: "slack", target: { channelId: home }, jobHome: true };
 }
 
 async function resolveSurfaceTarget(
@@ -191,7 +222,9 @@ async function createSurfaceContextRequest(ctx: ApiCtx): Promise<void> {
     threadTs = b.threadTs.trim();
   }
 
-  const resolved = await resolveSurfaceTarget(ctx, b);
+  const jobHome = await resolveJobHomeThread(ctx, b, threadTs);
+  if (jobHome === null) return;
+  const resolved = jobHome ? { ...jobHome, requiresInternalRoom: false } : await resolveSurfaceTarget(ctx, b);
   if (!resolved) return;
   if (threadTs && resolved.source !== "slack")
     return sendJson(res, 400, { error: "thread_unsupported", message: "threadTs only applies to Slack conversations" });
@@ -206,6 +239,7 @@ async function createSurfaceContextRequest(ctx: ApiCtx): Promise<void> {
     ...(b.live === true ? { live: true } : {}),
   };
   const request = await app.createContextRequest(resolved.source, query);
+  if (jobHome) return awaitJobHomeFulfillment(ctx, request.id, jobHome.target.channelId!);
   return awaitFulfillment(ctx, request.id, query.channelName, resolved.requiresInternalRoom, query.channelId);
 }
 
@@ -314,6 +348,25 @@ function awaitFulfillment(
   return awaitOutcome(ctx, requestId, FULFILL_WAIT_MS, { requiresInternalRoom, channelId, channelName }, (result) => {
     sendJson(ctx.res, 200, { ...(channelName ? { channel: `#${channelName}` } : {}), ...result });
   });
+}
+
+async function awaitJobHomeFulfillment(ctx: ApiCtx, requestId: string, channelId: string): Promise<void> {
+  const { res, app } = ctx;
+  const outcome = await awaitContextOutcome(app, requestId, { waitMs: FULFILL_WAIT_MS, pollMs: FULFILL_POLL_MS });
+  if (outcome.status === "done" || outcome.status === "failed") {
+    const cap = ctx.capability!;
+    if (!(await app.authorizesCapabilityScope(scopeAuthorizationClaims(cap))))
+      return sendJson(res, 403, {
+        error: "forbidden",
+        message: "the acting user is not currently authorized for this conversation",
+      });
+    const r = await app.resolveChannel(channelId);
+    if (r.kind !== "one" || r.channel.isExternal) return void rejectExternalChannel(res);
+  }
+  if (outcome.status === "done") return sendJson(res, 200, outcome.result);
+  if (outcome.status === "failed")
+    return sendJson(res, 502, { error: "surface_error", message: outcome.error ?? "the surface couldn't answer that" });
+  return sendJson(res, 504, { error: "surface_timeout", message: "the surface didn't answer in time — try again" });
 }
 
 const FILE_DOWNLOAD_TTL_MS = 5 * 60_000;
