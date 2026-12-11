@@ -295,6 +295,9 @@ export function createSurfaceContextFulfiller(deps: {
       } else {
         return post({ error: "malformed context request" });
       }
+      const explicitThread = typeof q.threadTs === "string" && q.threadTs ? q.threadTs : undefined;
+      const threadOnly = explicitThread !== undefined;
+      if (explicitThread) threadTs = explicitThread;
       if (
         !(await deps.externalParticipantsEnabled()) &&
         !(await isAllInternalRoom(directory, client, channel, {
@@ -324,7 +327,9 @@ export function createSurfaceContextFulfiller(deps: {
       );
       const before = typeof q.before === "string" && q.before ? q.before : undefined;
       const outcomes = await Promise.allSettled([
-        fetchContextHistory(client, channel, undefined, before, q.live === true),
+        threadOnly
+          ? Promise.resolve<Awaited<ReturnType<typeof fetchContextHistory>>>({ raw: [], hasMore: false })
+          : fetchContextHistory(client, channel, undefined, before, q.live === true),
         threadTs
           ? fetchContextHistory(client, channel, threadTs, before, q.live === true)
           : Promise.resolve<{ raw: SlackHistoryMessage[]; hasMore: boolean }>({ raw: [], hasMore: false }),

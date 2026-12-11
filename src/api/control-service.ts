@@ -506,7 +506,9 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     if (!allowed) return { ok: false, code: "not_found", message: `no cron ${id}` };
     const cron = await app.getCron(id);
     if (!cron) return { ok: false, code: "not_found", message: `no cron ${id}` };
-    if (!(await mayChange(app, cron, capability))) return { ok: false, code: "forbidden", message: "not your cron" };
+    const selfFire = ownFire && capability.actorId === cron.owner;
+    if (!selfFire && !(await mayChange(app, cron, capability)))
+      return { ok: false, code: "forbidden", message: "not your cron" };
     return { ok: true, cron, ownFire };
   }
   async function authorizedWebhook(

@@ -792,6 +792,34 @@ test("noteCron stores a flattened shift-change note, overwriting the previous on
   assert.equal(missing.ok ? "" : missing.code, "not_found");
 });
 
+test("a bot-owned cron's own fire, running as the bot, may note its cron; another bot's fire may not", async () => {
+  const { built, control } = setup();
+  const bot = "system:persona:p-batman";
+  const botScope = scopeId("persona", "p-batman");
+  const cron = await built.crons.create({
+    owner: bot,
+    ownerScopeId: botScope,
+    createdBy: bot,
+    botActor: true,
+    schedule: { everyMs: 3_600_000 },
+    action: "poll",
+  } as Parameters<typeof built.crons.create>[0]);
+  const threadRef = `cron:${cron.id}:fire:bot1`;
+  await built.crons.beginFire(cron.id, { fireKey: "kb", threadRef, firedAt: 1_700_000_000_000, status: "running" });
+  const noted = await control.noteCron(
+    cron.id,
+    "waiting on approval",
+    claims(bot, botScope, { threadRef, botActor: true }),
+  );
+  assert.ok(noted.ok, JSON.stringify(noted));
+  const other = await control.noteCron(
+    cron.id,
+    "hijack",
+    claims("system:persona:p-other", botScope, { threadRef, botActor: true }),
+  );
+  assert.equal(other.ok, false);
+});
+
 test("a note from the cron's own fire is anonymous and stamped with that fire's start time; other writers are attributed and notified", async () => {
   const { built, control } = setup();
   const created = await control.createCron({ schedule: { everyMs: 3_600_000 }, action: "poll" }, claims("U1"));

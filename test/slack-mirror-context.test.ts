@@ -568,3 +568,55 @@ test("a reply another of the deployment's bots wrote is not read back as this bo
     ],
   );
 });
+
+test("an explicit live threadTs reads that thread's replies only, even when the channel has more history", async () => {
+  const { createSurfaceContextFulfiller } = await import("../src/slack/surface-context.ts");
+  const { core, client } = fixture();
+  const historyCalls: unknown[] = [];
+  const historyClient = {
+    conversations: {
+      history: async (args: unknown) => {
+        historyCalls.push(args);
+        return { messages: [{ ts: "9.0", text: "top level", user: "U1" }], has_more: true };
+      },
+      replies: async (args: { ts: string }) => ({
+        messages: [
+          { ts: args.ts, text: "ticket ABC-1", user: "UBOT" },
+          { ts: "5.1", text: "approve deliver", user: "U2", thread_ts: args.ts },
+        ],
+      }),
+    },
+  };
+  const readHistory = createSlackHistoryReader({ core, ids, directory, ...allow, historyClient });
+  let outcome: any;
+  const fulfiller = createSurfaceContextFulfiller({
+    core: {
+      fulfillContextRequest: async (_id, result) => {
+        outcome = result;
+      },
+    } as SlackCoreClient,
+    directory,
+    ...allow,
+    serializer: createConversationSerializer({
+      ids,
+      directory,
+      readHistory,
+      externalParticipantsEnabled: async () => false,
+    }),
+    botToken: "test",
+    clientOptions: {},
+    historyClient,
+    readHistory,
+  });
+  const request = {
+    id: "thread",
+    query: { conversationTarget: "C1", threadTs: "5.0", count: 50, live: true },
+  } as import("../src/api/slack-core-client.ts").SurfaceContextRequest;
+  await fulfiller.fulfillSurfaceContext(client, request);
+  assert.equal(outcome.error, undefined);
+  assert.deepEqual(historyCalls, []);
+  assert.deepEqual(
+    outcome.result.messages.map((m: any) => m.text),
+    ["ticket ABC-1", "approve deliver"],
+  );
+});

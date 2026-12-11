@@ -154,6 +154,28 @@ describe("surface-context pulls", async () => {
     assert.equal((await asking).status, 200);
   });
 
+  it("passes a validated threadTs through for this conversation and a named channel, and rejects a malformed one", async () => {
+    const own = post("/v1/surface-context", { threadTs: "1712.0042" }, { "x-agent-capability": await cap() });
+    const ownQuery = await fulfillNext(() => ({ messages: [] }));
+    assert.equal(ownQuery.conversationTarget, "C9:1700.0001");
+    assert.equal(ownQuery.threadTs, "1712.0042");
+    assert.equal((await own).status, 200);
+
+    const named = post(
+      "/v1/surface-context",
+      { channel: "#eng", threadTs: "1712.0042" },
+      { "x-agent-capability": await cap() },
+    );
+    const namedQuery = await fulfillNext(() => ({ messages: [] }));
+    assert.equal(namedQuery.channelId, "C-ENG");
+    assert.equal(namedQuery.threadTs, "1712.0042");
+    assert.equal((await named).status, 200);
+
+    const bad = await post("/v1/surface-context", { threadTs: "C9:1.2" }, { "x-agent-capability": await cap() });
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as any).error, "invalid_thread_ts");
+  });
+
   it("only capabilities carrying a person's authority supply the original requester target, ignoring body overrides", async () => {
     for (const path of ["/v1/surface-context", "/v1/surface-file"]) {
       for (const personAuthority of [true, false]) {
