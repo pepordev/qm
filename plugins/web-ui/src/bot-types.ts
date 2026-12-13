@@ -21,12 +21,6 @@ export interface PersonaView {
   pinnedSessions?: CoreSession[];
 }
 
-export interface OwnCredential {
-  id: string;
-  service: string;
-  accountLabel?: string;
-}
-
 export interface PersonaAccessInput {
   scopeId: string;
   role: PersonaRole;

@@ -82,6 +82,8 @@ import {
   scopeId as toScopeId,
   personalScope,
   scopeLabel,
+  botActingScope,
+  botGrantsUsable,
 } from "../types.ts";
 import {
   answersPersonInChat,
@@ -292,6 +294,8 @@ import {
   createCredentialCatalog,
   type CredentialCatalogTurn,
   loadServiceCredentialGrants,
+  ownEnvKeys,
+  usableBotPersona,
   registerBrokeredTools,
   registerConnectorCredentials,
   registerKeychainCredentials,
@@ -783,22 +787,22 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         })),
       ];
       const grantReads = new Map<ScopeId | undefined, ReturnType<CredentialCatalogTurn["scopeKeychainGrants"]>>();
-      const credentialGrants = (personaScope: ScopeId | undefined) => {
+      const actingBot = botActingScope(actor.id);
+      const credentialGrants = (_wornPersona: ScopeId | undefined) => {
         const read =
-          grantReads.get(personaScope) ??
+          grantReads.get(undefined) ??
           Promise.all(
-            [scopeId, ...(personaScope ? [personaScope] : [])].map(async (grantScope) =>
-              (
-                (await deps.keychain?.grantsForScope(grantScope, {
-                  includePersonGrants: input.botActor !== true || grantScope === personaScope,
-                })) ?? []
-              ).map((row) => ({ ...row, grantScope })),
-            ),
-          ).then((scopes) => {
-            const rows = scopes.flat();
-            return rows.filter((row, i) => rows.findIndex((r) => r.credential.id === row.credential.id) === i);
-          });
-        grantReads.set(personaScope, read);
+            [scopeId]
+              .filter((grantScope) => botGrantsUsable(grantScope, undefined))
+              .map(async (grantScope) =>
+                (
+                  (await deps.keychain?.grantsForScope(grantScope, {
+                    includePersonGrants: input.botActor !== true,
+                  })) ?? []
+                ).map((row) => ({ ...row, grantScope })),
+              ),
+          ).then((scopes) => scopes.flat());
+        grantReads.set(undefined, read);
         return read;
       };
       const thread = threadPersona(storedSession, input.surface === "slack" ? input.surfaceOrigin : undefined);
@@ -1300,6 +1304,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         resolution,
         strictReadOnly,
         jobEnv: input.credentialEnv,
+        botPersona: usableBotPersona(resolution.personaScopeId, actingBot, actor.id, input.botActor === true),
+        botRuns: actingBot !== undefined,
+        personalEnvKeys:
+          !input.botActor && actor.type === "internal" && scopeId === personalScope(actor.id)
+            ? await ownEnvKeys(deps.keychain, actor.id)
+            : new Set<string>(),
         externalAllowed,
       });
       const missingSecrets = unavailableSecrets(secretEnv, serviceCredRecords, grantedCredSlugs, internalAudience);
