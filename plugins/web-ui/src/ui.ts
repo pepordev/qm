@@ -1,7 +1,7 @@
 import { previewFile } from "./file-open.ts";
-import { html, nothing, type TemplateResult } from "lit";
+import { html, noChange, nothing, type TemplateResult } from "lit";
+import { Directive, directive, type ElementPart } from "lit/directive.js";
 import { keyed } from "lit/directives/keyed.js";
-import { live } from "lit/directives/live.js";
 import { tip } from "./tooltip.ts";
 import { Check, ChevronDown, Download, type IconNode } from "lucide";
 import { icon, iconElement } from "./icons.ts";
@@ -64,6 +64,25 @@ export function workingWave(): TemplateResult {
   });
 }
 
+class SelectValueDirective extends Directive {
+  private latest = "";
+  render(_value: string): typeof noChange {
+    return noChange;
+  }
+  override update(part: ElementPart, [value]: [string]): typeof noChange {
+    const select = part.element as HTMLSelectElement;
+    this.latest = value;
+    select.value = value;
+    if (select.value !== value)
+      queueMicrotask(() => {
+        if (select.value !== this.latest) select.value = this.latest;
+      });
+    return noChange;
+  }
+}
+
+const selectValue = directive(SelectValueDirective);
+
 export function fieldSelect(props: {
   options: TemplateResult | TemplateResult[];
   onChange: (value: string, event: Event) => void;
@@ -86,7 +105,7 @@ export function fieldSelect(props: {
       aria-description=${props.ariaDescription ?? nothing}
       aria-describedby=${props.describedBy ?? nothing}
       data-focus-key=${props.focusKey ?? nothing}
-      .value=${props.value === undefined ? nothing : live(props.value)}
+      ${props.value === undefined ? nothing : selectValue(props.value)}
       ?disabled=${props.disabled ?? false}
       @change=${(e: Event) => props.onChange((e.currentTarget as HTMLSelectElement).value, e)}
     >
