@@ -434,6 +434,7 @@ export async function getScopeConfig(ctx: ApiCtx): Promise<void> {
     serviceCredentials,
     directoryMembers,
     directoryChannels,
+    directoryPersonas,
     sharingPostureOverride,
     egress,
   ] = await Promise.all([
@@ -451,6 +452,9 @@ export async function getScopeConfig(ctx: ApiCtx): Promise<void> {
       : undefined,
     includes("credentials") && parseScopeId(targetScope).kind === "org"
       ? read("channels", () => deps.directory.listChannels?.())
+      : undefined,
+    includes("credentials") && parseScopeId(targetScope).kind === "org"
+      ? read("personas", () => deps.personas?.summariesIn(tenantOf(ctx)))
       : undefined,
     includes("governance") ? deps.config.getSharingPostureOwnDurable(targetScope) : undefined,
     includes("governance") ? scopeEgress(deps, targetScope) : undefined,
@@ -481,7 +485,12 @@ export async function getScopeConfig(ctx: ApiCtx): Promise<void> {
       ? { soulVersion: deps.config.soulVersion(targetScope), soulHistory: deps.config.soulHistory(targetScope) }
       : {}),
     ...(includes("credentials")
-      ? { serviceCredentials, directoryMembers: directoryMembers ?? [], directoryChannels: directoryChannels ?? [] }
+      ? {
+          serviceCredentials,
+          directoryMembers: directoryMembers ?? [],
+          directoryChannels: directoryChannels ?? [],
+          directoryPersonas: directoryPersonas ?? [],
+        }
       : {}),
     ...(includes("governance") ? { sharingPostureOverride, ...egress } : {}),
     ...modelOptions,

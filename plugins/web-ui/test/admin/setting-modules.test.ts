@@ -86,17 +86,18 @@ test("credential edits carry the loaded revision and preserve injection settings
   });
 });
 
-test("env credentials save the people and channels they are shared with", () => {
+test("env credentials save the people, channels and bots they are shared with", () => {
   const state = new CredentialState();
   state.begin({
     slug: "steel",
     name: "Steel",
     delivery: "env",
     envKey: "STEEL_API_KEY",
-    grantees: ["personal:U1", "channel:C1"],
+    grantees: ["personal:U1", "channel:C1", "persona:P1"],
     updatedAt: 1,
   });
-  assert.deepEqual(state.collect().grantees, ["personal:U1", "channel:C1"]);
+  assert.deepEqual(state.collect().grantees, ["personal:U1", "channel:C1", "persona:P1"]);
+  assert.equal(state.validate(state.collect()), "");
   state.draft.people = "";
   assert.equal(state.validate(state.collect()), "Add at least one person or choose org-wide access.");
 });

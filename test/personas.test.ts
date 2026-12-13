@@ -80,6 +80,10 @@ test("the creator owns the personas they make and others cannot see them", async
   );
   assert.deepEqual(ok(await personas.list(BOB)), []);
   assert.equal((await personas.detail(BOB, ada.id)).status, "not_found");
+  assert.deepEqual(
+    (await personas.summariesIn(testTenant)).map((p) => p.name),
+    ["Ada"],
+  );
 });
 
 test("sharing a bot with another bot does not share it with that bot's users", async () => {
