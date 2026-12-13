@@ -6,6 +6,10 @@ image:
 
 imagePullSecrets: []
 
+# Extra pod-template annotations for every service Deployment (e.g. Stakater Reloader
+# `secret.reloader.stakater.com/reload`); services.<name>.podAnnotations adds or overrides per service.
+podAnnotations: {}
+
 serviceAccount:
   create: false
   name: ""
