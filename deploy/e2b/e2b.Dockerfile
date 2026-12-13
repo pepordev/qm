@@ -28,7 +28,7 @@ RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/tr
   && pg_ctlcluster ${PG_MAJOR} main stop
 
 RUN npm install -g --allow-scripts=@anthropic-ai/claude-code \
-      @anthropic-ai/claude-code@2.1.210 \
+      @anthropic-ai/claude-code@2.1.318 \
       @openai/codex@0.144.4 \
   && claude --version \
   && codex --version

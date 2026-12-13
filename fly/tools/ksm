@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ -z "${KSM_CONFIG:-}" ] && [ -n "${KEEPER_CREDENTIALS:-}" ]; then
+  KSM_CONFIG="$KEEPER_CREDENTIALS"
+  export KSM_CONFIG
+fi
+unset KEEPER_CREDENTIALS
+exec /opt/ksm/ksm "$@"
