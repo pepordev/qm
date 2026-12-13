@@ -98,6 +98,7 @@ export function createMessagingMethods(
   | "listWebhooks"
   | "listWebhookEvents"
   | "setWebhookEnabled"
+  | "deleteWebhook"
   | "updateWebhook"
   | "pendingDeliveries"
   | "enqueueDelivery"
@@ -352,6 +353,9 @@ export function createMessagingMethods(
     },
     setWebhookEnabled(id, enabled) {
       return deps.webhooks.setEnabled(id, enabled);
+    },
+    deleteWebhook(id) {
+      return deps.webhooks.delete(id);
     },
     async updateWebhook(id, patch) {
       const envProblem = await secretEnvProblem(deps.serviceCreds, patch.env);

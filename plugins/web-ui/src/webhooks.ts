@@ -433,6 +433,7 @@ function openWebhook(w: WebhookView, opts: { push?: boolean; editing?: WebhookEd
               ? html`<button class="btn danger" @click=${() => void setWebhookEnabled(w.id, false)}>Disable</button>`
               : html`<button class="btn" @click=${() => void setWebhookEnabled(w.id, true)}>Re-enable</button>`
           }
+          <button class="btn danger" @click=${() => void deleteWebhook(w)}>Delete</button>
         </div>
       </div>
     `,
@@ -497,6 +498,25 @@ async function loadWebhookEvents(id: string, host: HTMLElement): Promise<void> {
       host,
     );
   }
+}
+
+async function deleteWebhook(w: WebhookView): Promise<void> {
+  const label = w.title || w.id;
+  if (!window.confirm(`Delete webhook "${label}"? Its URL stops working and its delivery history is removed.`)) return;
+  let notice: string;
+  let deleted = false;
+  try {
+    await api(`/api/webhooks/${encodeURIComponent(w.id)}`, { method: "DELETE" });
+    notice = "Webhook deleted.";
+    deleted = true;
+  } catch (e) {
+    notice = errMessage(e, "Couldn't delete webhook.");
+  }
+  await refreshWebhooks();
+  webhooksNotice = notice;
+  const still = deleted ? undefined : webhookList.find((x) => x.id === w.id);
+  if (still) openWebhook(still);
+  else drawWebhooksPage();
 }
 
 async function setWebhookEnabled(id: string, enabled: boolean): Promise<void> {

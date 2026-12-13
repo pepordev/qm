@@ -233,6 +233,23 @@ async function updateWebhook(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { webhook: redactWebhook(r.webhook), url: inboundUrl(deps.publicUrl, r.webhook.id) });
 }
 
+async function deleteWebhook(ctx: ApiCtx): Promise<void> {
+  const { res, app, deps, params, capability, actor, url } = ctx;
+  if (capability) {
+    const r = await deps.control.deleteWebhook(params.id!, capability);
+    if (!r.ok) return sendJson(res, WEBHOOK_ERROR_STATUS[r.code] ?? 400, { error: r.code, message: r.message });
+    return sendJson(res, 200, { ok: true });
+  }
+  const id = params.id!;
+  const webhook = await app.getWebhook(id);
+  const principalId = actor?.p ?? url.searchParams.get("principalId");
+  if (!webhook || !principalId || !(await administersWebhook(app, webhook, { actorId: principalId }))) {
+    return sendJson(res, 404, { error: "not_found" });
+  }
+  await app.deleteWebhook(id);
+  return sendJson(res, 200, { ok: true });
+}
+
 const disableWebhook = (ctx: ApiCtx): Promise<void> => setWebhookEnabled(ctx, false);
 const enableWebhook = (ctx: ApiCtx): Promise<void> => setWebhookEnabled(ctx, true);
 
@@ -256,6 +273,14 @@ export const webhookRoutes: ReadonlyArray<Route<ApiCtx>> = withInternalAudience(
     actor: "query.viewer",
     auth: "either",
     handle: listWebhookEvents,
+  },
+  {
+    method: "DELETE",
+    path: "/v1/webhooks/:id",
+    browser: true,
+    actor: "query.principalId",
+    auth: "either",
+    handle: deleteWebhook,
   },
   {
     method: "POST",

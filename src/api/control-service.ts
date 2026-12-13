@@ -227,6 +227,10 @@ export interface ControlService {
     id: string,
     claims: CapabilityClaims,
   ): Promise<ControlOk<Record<never, never>> | ControlErr<"not_found" | "forbidden">>;
+  deleteWebhook(
+    id: string,
+    claims: CapabilityClaims,
+  ): Promise<ControlOk<Record<never, never>> | ControlErr<"not_found" | "forbidden">>;
   updateWebhook(
     id: string,
     patch: WebhookPatch,
@@ -945,6 +949,13 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
 
     async disableWebhook(id, capability) {
       return this.setWebhookEnabled(id, false, capability);
+    },
+
+    async deleteWebhook(id, capability) {
+      const auth = await authorizedWebhook(id, capability);
+      if (!auth.ok) return auth;
+      await app.deleteWebhook(id);
+      return { ok: true };
     },
 
     async updateWebhook(id, patch, capability) {
