@@ -22,6 +22,7 @@ import { tip } from "./tooltip";
 import { openSkillById } from "./skills";
 import { cronTitle, openCronById } from "./crons";
 import { drawFiles, openFilesOwnedBy } from "./files";
+import { openWebhookById } from "./webhooks";
 import {
   BOT_STATE_LABELS,
   botAvatarTpl,
@@ -71,6 +72,11 @@ export function personaSeeds(): Array<{ scopeId: string; name: string; kind: "pe
 function openPersonaSkill(skillId: string): void {
   openSkillById(skillId);
   switchView("skills");
+}
+
+function openPersonaWebhook(webhookId: string): void {
+  openWebhookById(webhookId);
+  switchView("webhooks");
 }
 
 function openPersonaCron(cronId: string): void {
@@ -456,6 +462,7 @@ function manageDeps(): ManageDeps {
     forkPersona,
     openSkill: openPersonaSkill,
     openCron: openPersonaCron,
+    openWebhook: openPersonaWebhook,
     backToList,
     iconNotice,
     setNotice: (msg) => {

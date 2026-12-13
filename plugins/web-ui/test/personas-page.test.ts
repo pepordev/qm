@@ -442,6 +442,7 @@ test("a reader can add bots but cannot edit other access", async () => {
   assert.deepEqual(sections(main), {
     Skills: { actions: [], items: [] },
     Crons: { actions: ["New cron"], items: [] },
+    Webhooks: { actions: ["New webhook"], items: [] },
     "Channels and groups": { actions: [], items: ["#design"] },
     "Who has access": { actions: ["Add bots"], items: ["You"] },
   });
