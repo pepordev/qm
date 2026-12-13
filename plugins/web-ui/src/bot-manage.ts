@@ -52,6 +52,7 @@ export interface ManageDeps {
   openSkill: (skillId: string) => void;
   openCron: (cronId: string) => void;
   openWebhook: (webhookId: string) => void;
+  openApp: (appId: string) => void;
   backToList: () => void;
   iconNotice: (done: string, persona: PersonaView, warning?: string) => Flash;
   setNotice: (msg: string) => void;
@@ -194,6 +195,21 @@ function webhooksSection(persona: PersonaDetail): TemplateResult {
     body,
     `A webhook set up in a chat with ${persona.name} runs as ${persona.name}.`,
   );
+}
+
+function appsSection(persona: PersonaDetail): TemplateResult {
+  const body = persona.apps?.length
+    ? html`<div class="persona-skill-list">
+        ${persona.apps.map(
+          (app) =>
+            html`<button class="persona-skill" type="button" @click=${() => md().openApp(app.id)}>
+              <span class="persona-skill-name" dir="auto">${app.displayName?.trim() || app.name || app.id}</span>
+              <span class="persona-skill-description hint">${app.status}${app.public ? " · public" : ""}</span>
+            </button>`,
+        )}
+      </div>`
+    : emptyTpl("No apps yet.");
+  return sectionTpl("Apps", nothing, body, `Apps published by ${persona.name} are owned by ${persona.name}.`);
 }
 
 function cronsSection(persona: PersonaDetail): TemplateResult {
@@ -659,7 +675,7 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
             ${editable ? contextModelSection(`persona:${persona.id}`) : nothing}
             ${contextSecretsSection(`persona:${persona.id}`, draw)}
             ${canManageSlack ? personaSlackSection(persona.id, draw, (done, warning) => md().iconNotice(done, persona, warning)) : nothing}
-            ${skillsSection(persona)} ${cronsSection(persona)} ${webhooksSection(persona)}
+            ${skillsSection(persona)} ${cronsSection(persona)} ${webhooksSection(persona)} ${appsSection(persona)}
           </div>
         </div>
         ${
