@@ -1,3 +1,4 @@
+import { shapeTrigger } from "../extensions/registry.ts";
 import { loopAdministration } from "./loop-administration.ts";
 import { cronAdministration } from "./cron-administration.ts";
 import type { ScopeId } from "../types.ts";
@@ -220,7 +221,8 @@ export function createMessagingMethods(
     });
 
   return {
-    async createCron(input, trial) {
+    async createCron(proposed, trial) {
+      const input = shapeTrigger("cron", proposed);
       await validateRuntime(input);
       validateUserSchedule(input.schedule);
       await trialBeforeSave(input.script, input.schedule, trial);
@@ -312,8 +314,8 @@ export function createMessagingMethods(
       auditCron("cron_retarget", before, by);
       return deps.crons.get(id);
     },
-    async createWebhook(input) {
-      const webhook = await deps.webhooks.create(input);
+    async createWebhook(proposed) {
+      const webhook = await deps.webhooks.create(shapeTrigger("webhook", proposed));
       h.recordAudit({
         at: Date.now(),
         principalId: webhook.createdBy,

@@ -1,4 +1,5 @@
 import { loadConfig } from "../config.ts";
+import { loadExtensions } from "../extensions/load.ts";
 import { s3Client } from "../persistence/s3.ts";
 import { waitUntilBucketExists, type S3Client } from "@aws-sdk/client-s3";
 import { resolve } from "node:path";
@@ -19,6 +20,7 @@ export async function awaitBucket(
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await loadExtensions();
   const config = loadConfig();
   if (config.s3Endpoint) {
     const bucket = config.s3Bucket;

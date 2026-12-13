@@ -1,11 +1,13 @@
 import "./instrument.ts";
 import { loadConfig } from "../config.ts";
+import { loadExtensions } from "../extensions/load.ts";
 import { buildApp, stopWithBackstop } from "../wiring.ts";
 import { shutdownOnUncaught } from "../util/process-guard.ts";
 import { migrateDatabase } from "../persistence/pg-pool.ts";
 import { bindBootTenant, inBootTenant, readBootTenant } from "../tenants/boot.ts";
 import { loadTenant } from "../tenants/cache.ts";
 
+await loadExtensions();
 const config = loadConfig();
 const built = buildApp(config);
 if (config.databaseUrl) await migrateDatabase(config.databaseUrl);

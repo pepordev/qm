@@ -1,9 +1,11 @@
 import { loadConfig } from "./config.ts";
+import { loadExtensions } from "./extensions/load.ts";
 import { installCronQueue } from "./cron/job-queue.ts";
 import { migrateDatabase, pgvectorAvailable } from "./persistence/pg-pool.ts";
 import { buildApp } from "./wiring.ts";
 import { inBootTenant, readBootTenant } from "./tenants/boot.ts";
 
+await loadExtensions();
 const config = loadConfig();
 const { runtime, checkReadiness } = buildApp(config);
 try {

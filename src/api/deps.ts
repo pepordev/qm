@@ -34,6 +34,7 @@ export interface ServerDeps extends Core {
   slackEnvTenant?: string;
   oauthStateSecret?: string;
   oauthFetch?: FetchLike;
+  mcpOAuthFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   brokerFetch?: BrokerFetch;
   gitHttpFetch?: GitHttpFetch;
   itemImageFetch?: AddressFetch;

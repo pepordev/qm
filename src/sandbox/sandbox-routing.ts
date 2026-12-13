@@ -6,6 +6,7 @@ import { bootTenant, tenancyBooted } from "../tenants/boot.ts";
 import { boundTenant } from "../tenants/context.ts";
 import type { ScopeId } from "../types.ts";
 import { swallow, swallowAs } from "../util/errors.ts";
+import { sandboxBackendExtension } from "../extensions/registry.ts";
 import {
   CapabilityUnsupportedError,
   SandboxProvisionCleanupError,
@@ -37,9 +38,16 @@ const createdSize = (
   diskTotalGb: record.spec?.diskGb || live?.diskGb || sample.diskTotalGb,
 });
 
-export type SandboxBackendName = (typeof SANDBOX_BACKEND_NAMES)[number];
+export type BuiltinSandboxBackendName = (typeof SANDBOX_BACKEND_NAMES)[number];
 
 export type SandboxBackends = Record<string, Sandbox>;
+
+export interface ExtensionSandboxBackends {
+  builtin?: never;
+}
+
+export type SandboxBackendName =
+  BuiltinSandboxBackendName | Exclude<Extract<keyof ExtensionSandboxBackends, string>, "builtin">;
 
 export class NoDefaultSandboxError extends Error {
   constructor() {
@@ -65,7 +73,7 @@ const TENANT_SEPARATED: ReadonlySet<string> = new Set<SandboxBackendName>([
 ]);
 
 export function tenantMayUse(name: string): boolean {
-  if (TENANT_SEPARATED.has(name) || !tenancyBooted()) return true;
+  if (TENANT_SEPARATED.has(name) || sandboxBackendExtension(name)?.tenantSeparated || !tenancyBooted()) return true;
   const tenant = boundTenant();
   const boot = bootTenant();
   return boot !== undefined && (tenant === undefined || tenant === boot);
