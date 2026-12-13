@@ -35,6 +35,9 @@ spec:
     metadata:
       annotations:
         checksum/secret-env: {{ include (print $root.Template.BasePath "/secret.yaml") $root | sha256sum }}
+        {{- with merge (dict) ($svc.podAnnotations | default dict) ($root.Values.podAnnotations | default dict) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         {{- include "qm.selectorLabels" $root | nindent 8 }}
         app.kubernetes.io/component: {{ $name }}
