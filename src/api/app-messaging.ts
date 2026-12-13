@@ -6,7 +6,7 @@ import { orgId as orgIdOf } from "../config.ts";
 import { parseScopeId, scopeId, scopeOwnerFilter, slackAppOf, wornOn } from "../types.ts";
 import { personIds, personKey, personKeys, samePersonInDirectory, samePersonMatcher } from "../directory/person.ts";
 import type { DirectoryMember } from "../directory/directory-store.ts";
-import type { Destination } from "../types.ts";
+import type { DeliveryProvenance, Destination, Session } from "../types.ts";
 import type { SurfaceContextRequest, SurfaceContextResult } from "../reach/reach.ts";
 import { reportFailureAs } from "../util/errors.ts";
 import { declineUnreachableApproval } from "../core/approval-requester.ts";
@@ -677,6 +677,10 @@ export function createMessagingMethods(
       if (input.sessionId && extra.recipient)
         await surfaceFiredSession(deps.sessions, input.sessionId, extra.recipient.principalId);
       const sender = await deps.directory.get(input.senderId).catch(() => null);
+      const provenance =
+        input.sessionId && !input.react && !input.delete && !input.edit
+          ? jobPostProvenance(await deps.sessions.get(input.sessionId).catch(() => null))
+          : undefined;
       const { persona } = input.currentDestination ?? {};
       if (persona) baseDestination = wornOn(baseDestination, persona, slackAppOf(input.currentDestination!));
       const delivery = await reachEnqueue({
@@ -691,6 +695,7 @@ export function createMessagingMethods(
         ),
         text: input.text ?? "",
         idempotencyKey: `reach:${randomUUID()}`,
+        ...(provenance ? { provenance } : {}),
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         ...(!input.react && !input.delete && sender?.displayName ? { attributeAs: sender.displayName } : {}),
       });
@@ -707,5 +712,24 @@ export function createMessagingMethods(
     resolveReachTarget(target, authorityId, opts) {
       return resolveReachTargetFor(target, authorityId, opts);
     },
+  };
+}
+
+const JOB_THREAD = /^(cron|webhook):([^:]+):/;
+
+function jobPostProvenance(
+  session: Pick<Session, "id" | "threadRef" | "scopeId" | "surface" | "title"> | null,
+): DeliveryProvenance | undefined {
+  const job = session ? JOB_THREAD.exec(session.threadRef) : null;
+  if (!session || !job) return undefined;
+  return {
+    trigger: job[1]!,
+    surface: session.surface ?? job[1]!,
+    fireKey: session.threadRef,
+    sourceId: job[2]!,
+    ...(session.title?.trim() ? { sourceTitle: session.title.trim() } : {}),
+    sourceScopeId: session.scopeId,
+    sourceThreadRef: session.threadRef,
+    sourceSessionId: session.id,
   };
 }
