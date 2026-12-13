@@ -1,6 +1,6 @@
 FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node-runtime
 RUN npm install -g --allow-scripts=@anthropic-ai/claude-code \
-      @anthropic-ai/claude-code@2.1.210 \
+      @anthropic-ai/claude-code@2.1.318 \
       @openai/codex@0.144.4
 
 FROM debian:12-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
@@ -32,8 +32,55 @@ RUN case "$TARGETARCH" in \
   && gh --version \
   && rm -rf /root/.local/state/gh
 
+ARG MISE_VERSION=2026.9.16
+RUN case "$TARGETARCH" in \
+      amd64) MISE_ARCH=x64; MISE_SHA=2e022482d62a3b9e6c0bc51d3e883401bfa7e4684b60f3b819b21eae4ebdb438 ;; \
+      arm64) MISE_ARCH=arm64; MISE_SHA=a19097ac76225b3ebe78b1a93ad302f1fe3e6fa9f40edf724deb3b83244bb7ff ;; \
+      *) exit 1 ;; \
+    esac \
+  && curl -fsSL "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${MISE_ARCH}.tar.gz" -o /tmp/mise.tgz \
+  && echo "$MISE_SHA  /tmp/mise.tgz" | sha256sum -c - \
+  && tar xzf /tmp/mise.tgz -C /tmp \
+  && install /tmp/mise/bin/mise /usr/local/bin/mise \
+  && rm -rf /tmp/mise /tmp/mise.tgz \
+  && mise --version
+
+ARG ASDF_VERSION=0.20.2
+RUN case "$TARGETARCH" in \
+      amd64) ASDF_SHA=6d45e6fab12f50a259b5643adf06a2e77af30a87300b4402440eda09af467a6d ;; \
+      arm64) ASDF_SHA=356e135a608bdfba34038c1f18c4b82434d7b6d546e30dbf372c61baaa2f442c ;; \
+      *) exit 1 ;; \
+    esac \
+  && curl -fsSL "https://github.com/asdf-vm/asdf/releases/download/v${ASDF_VERSION}/asdf-v${ASDF_VERSION}-linux-${TARGETARCH}.tar.gz" -o /tmp/asdf.tgz \
+  && echo "$ASDF_SHA  /tmp/asdf.tgz" | sha256sum -c - \
+  && tar xzf /tmp/asdf.tgz -C /tmp asdf \
+  && install /tmp/asdf /usr/local/bin/asdf \
+  && rm -f /tmp/asdf /tmp/asdf.tgz \
+  && asdf --version
+
+ARG KSM_VERSION=1.5.0
+RUN case "$TARGETARCH" in \
+      amd64) KSM_SHA=be4c92756aa6e0e9dca30a525b54d1a8429aef51a431d74d88f9fea2bae9a45d ;; \
+      arm64) KSM_SHA=2ab6fc8bebd66b4a64b48a74ecccf29371542352375aec8c653cc72c74e4ab6a ;; \
+      *) exit 1 ;; \
+    esac \
+  && curl -fsSL "https://github.com/Keeper-Security/secrets-manager/releases/download/ksm-cli-v${KSM_VERSION}/keeper-secrets-manager-cli-linux-${TARGETARCH}-${KSM_VERSION}.tar.gz" -o /tmp/ksm.tgz \
+  && echo "$KSM_SHA  /tmp/ksm.tgz" | sha256sum -c - \
+  && mkdir -p /tmp/ksm /opt/ksm \
+  && tar xzf /tmp/ksm.tgz -C /tmp/ksm ./ksm-base \
+  && install /tmp/ksm/ksm-base /opt/ksm/ksm \
+  && rm -rf /tmp/ksm /tmp/ksm.tgz
+COPY fly/tools/ksm /usr/local/bin/ksm
+RUN chmod +x /usr/local/bin/ksm && HOME=/tmp ksm version
+
 RUN claude --version \
-  && codex --version
+  && codex --version \
+  && npm --version
+
+ENV MISE_DATA_DIR=/root/.local/share/mise
+ENV ASDF_DATA_DIR=/root/.asdf
+ENV NPM_CONFIG_PREFIX=/root/.npm-global
+ENV PATH="/root/.local/share/mise/shims:/root/.asdf/shims:/root/.npm-global/bin:/root/.local/bin:${PATH}"
 
 ARG AWSCLI_VERSION=2.34.54
 RUN case "$TARGETARCH" in \
