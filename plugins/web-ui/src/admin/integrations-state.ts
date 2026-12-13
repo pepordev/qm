@@ -168,6 +168,229 @@ class ConnectorsState extends Status {
   }
 }
 export const connectors = new ConnectorsState();
+export type McpAuthMode = "oauth-user" | "none" | "bearer" | "client-credentials";
+export type McpServerRow = {
+  id: string;
+  name: string;
+  url: string;
+  auth: McpAuthMode;
+  credentialScope?: "shared" | "per-user";
+  credentialHost?: string;
+  clientId?: string;
+  oauthAuthorizeUrl?: string;
+  oauthTokenUrl?: string;
+  oauthScopes?: string[];
+  readOnly: boolean;
+  enabled: boolean;
+  updatedAt?: number;
+  updatedBy?: string;
+  hasBearerToken?: boolean;
+  hasClientSecret?: boolean;
+};
+export type McpToolRow = { name: string; serverId: string; description?: string; readOnly?: boolean };
+type McpDraft = {
+  id: string;
+  name: string;
+  url: string;
+  auth: McpAuthMode;
+  clientId: string;
+  clientSecret: string;
+  bearerToken: string;
+  oauthIssuer: string;
+  oauthScopes: string;
+  readOnly: boolean;
+  enabled: boolean;
+};
+const MCP_ID = /^[a-z][a-z0-9-]{1,39}$/;
+const emptyMcpDraft = (): McpDraft => ({
+  id: "",
+  name: "",
+  url: "",
+  auth: "oauth-user",
+  clientId: "",
+  clientSecret: "",
+  bearerToken: "",
+  oauthIssuer: "",
+  oauthScopes: "",
+  readOnly: false,
+  enabled: true,
+});
+export class McpServersState {
+  list: McpServerRow[] = [];
+  tools: McpToolRow[] = [];
+  available = true;
+  editor = false;
+  editing = "";
+  draft: McpDraft = emptyMcpDraft();
+  revision = 0;
+  saving = false;
+  message = "";
+  tone = "";
+  request = 0;
+  render = () => {};
+  change<K extends keyof McpDraft>(field: K, value: McpDraft[K]) {
+    this.draft = { ...this.draft, [field]: value };
+    this.revision++;
+    this.render();
+  }
+  toolsFor(id: string): McpToolRow[] {
+    return this.tools.filter((t) => t.serverId === id);
+  }
+  reset() {
+    this.editor = false;
+    this.editing = "";
+    this.draft = emptyMcpDraft();
+    this.revision++;
+    this.render();
+  }
+  edit(server?: McpServerRow) {
+    this.editing = server?.id || "";
+    this.draft = server
+      ? {
+          ...emptyMcpDraft(),
+          id: server.id,
+          name: server.name,
+          url: server.url,
+          auth: server.auth,
+          clientId: server.clientId || "",
+          oauthScopes: (server.oauthScopes || []).join(" "),
+          readOnly: server.readOnly,
+          enabled: server.enabled,
+        }
+      : emptyMcpDraft();
+    this.editor = true;
+    this.revision++;
+    this.render();
+  }
+  setStatus(message: string, tone: string) {
+    this.message = message;
+    this.tone = tone;
+    this.render();
+  }
+  private failure(result: { status?: number; data?: any }, fallback: string): string {
+    if (result.status === 403) return "Only an org admin can manage MCP servers.";
+    return result.data?.message || fallback;
+  }
+  async load() {
+    const request = ++this.request;
+    const result = await context.api("GET", "/api/mcp-servers");
+    if (request !== this.request) return;
+    if (result.status === 404) {
+      this.available = false;
+      return this.render();
+    }
+    this.available = true;
+    if (!result.ok) return this.setStatus(this.failure(result, "Failed to load MCP servers."), "err");
+    this.list = result.data?.servers || [];
+    this.tools = result.data?.tools || [];
+    this.render();
+  }
+  body(): Record<string, unknown> {
+    const d = this.draft;
+    const body: Record<string, unknown> = {
+      name: d.name.trim() || d.id.trim(),
+      url: d.url.trim(),
+      auth: d.auth,
+      readOnly: d.readOnly,
+      enabled: d.enabled,
+    };
+    if (d.auth === "oauth-user") {
+      if (d.clientId.trim()) body.clientId = d.clientId.trim();
+      if (d.oauthIssuer.trim()) body.oauthIssuer = d.oauthIssuer.trim();
+      if (d.oauthScopes.trim()) body.oauthScopes = d.oauthScopes.trim();
+    }
+    if (d.auth === "bearer" && d.bearerToken) body.bearerToken = d.bearerToken;
+    if (d.auth === "client-credentials") {
+      body.clientId = d.clientId.trim();
+      if (d.clientSecret) body.clientSecret = d.clientSecret;
+    }
+    return body;
+  }
+  validate(): string {
+    const d = this.draft;
+    const existing = this.list.find((s) => s.id === this.editing);
+    if (!MCP_ID.test(d.id.trim()))
+      return "ID must be 2-40 characters: lowercase letters, digits, hyphens, starting with a letter.";
+    let url: URL;
+    try {
+      url = new URL(d.url.trim());
+    } catch {
+      return "Enter the server URL, e.g. https://mcp.example.com/mcp.";
+    }
+    if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+      return "The server URL must use HTTPS.";
+    if (d.auth === "bearer" && !d.bearerToken && !(existing?.auth === "bearer" && existing.hasBearerToken))
+      return "Bearer authentication needs a token.";
+    if (d.auth === "client-credentials") {
+      if (!d.clientId.trim()) return "Client credentials need a client ID.";
+      if (!d.clientSecret && !(existing?.auth === "client-credentials" && existing.hasClientSecret))
+        return "Client credentials need a client secret.";
+    }
+    return "";
+  }
+  async save() {
+    if (this.saving) return;
+    const problem = this.validate();
+    if (problem) return this.setStatus(problem, "err");
+    const id = this.draft.id.trim(),
+      revision = this.revision,
+      body = this.body();
+    this.saving = true;
+    this.setStatus(
+      this.draft.auth === "oauth-user" && !this.draft.clientId.trim()
+        ? "Registering QM with the server..."
+        : "Saving...",
+      "saving",
+    );
+    try {
+      const result = await context.api("PUT", "/api/mcp-servers/" + encodeURIComponent(id), body);
+      if (!result.ok) return this.setStatus(this.failure(result, "Save failed."), "err");
+      if (revision === this.revision) this.reset();
+      await this.load();
+      const tools = Array.isArray(result.data?.tools) ? result.data.tools.length : undefined;
+      const note = revision + 1 === this.revision ? "" : " Your newer edits are not saved.";
+      this.setStatus(
+        (tools === undefined ? "Saved." : `Saved. ${tools} tool${tools === 1 ? "" : "s"} found.`) + note,
+        "ok",
+      );
+    } catch {
+      this.setStatus("Save failed. Please try again.", "err");
+    } finally {
+      this.saving = false;
+      this.render();
+    }
+  }
+  async setEnabled(server: McpServerRow, enabled: boolean) {
+    const result = await context.api("PUT", "/api/mcp-servers/" + encodeURIComponent(server.id), {
+      name: server.name,
+      url: server.url,
+      auth: server.auth,
+      readOnly: server.readOnly,
+      enabled,
+      validate: false,
+    });
+    if (!result.ok) return this.setStatus(this.failure(result, "Update failed."), "err");
+    await this.load();
+    this.setStatus(enabled ? `${server.name} enabled.` : `${server.name} disabled.`, "ok");
+  }
+  async remove(server: McpServerRow) {
+    if (
+      !confirm(
+        "Delete the MCP server " +
+          server.name +
+          "? Its tools disappear for everyone. People's connected accounts stay in their keychain until they remove them.",
+      )
+    )
+      return;
+    const revision = this.revision;
+    const result = await context.api("DELETE", "/api/mcp-servers/" + encodeURIComponent(server.id));
+    if (!result.ok) return this.setStatus(this.failure(result, "Delete failed."), "err");
+    if (revision === this.revision && this.editing === server.id) this.reset();
+    await this.load();
+    this.setStatus("Deleted", "ok");
+  }
+}
+export const mcpServers = new McpServersState();
 class SlackInstallationState extends Status {
   data: Record<string, any> = {};
   editor = false;

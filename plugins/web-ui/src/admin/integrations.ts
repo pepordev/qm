@@ -16,14 +16,17 @@ import {
   context,
   connectorName,
   loadScope,
+  mcpServers,
   type SlackSetting,
+  type McpAuthMode,
+  type McpServerRow,
 } from "./integrations-state.ts";
 
 let page: AdminPage;
 let failure = "";
 let loading = false;
 const draw = () => page?.host.isConnected && render(template(), page.host);
-for (const owner of [...states.values(), connectors, installation]) owner.render = draw;
+for (const owner of [...states.values(), connectors, installation, mcpServers]) owner.render = draw;
 for (const s of states.values()) s.save = () => save(s);
 
 export async function mount(next: AdminPage) {
@@ -33,7 +36,7 @@ export async function mount(next: AdminPage) {
   loading = true;
   draw();
   if (next.view === "connectors") {
-    await connectors.load();
+    await Promise.all([connectors.load(), mcpServers.load()]);
     if (next.current()) loading = false;
     return draw();
   }
@@ -79,7 +82,7 @@ function template() {
       ? html`<div id="view-connectors">${skeletonCards("Loading connectors…")}</div>`
       : html`<div id="view-governance">${skeletonCards("Loading Slack settings…", 4)}</div>`;
   return page.view === "connectors"
-    ? html`<div id="view-connectors">${connectorsCard()}${builtIns()}</div>`
+    ? html`<div id="view-connectors">${connectorsCard()}${mcpServersCard()}${builtIns()}</div>`
     : html`<div id="view-governance">
         <div class="governance-content">
           ${failure ? html`<p class="hint" role="status">${failure}</p>` : nothing}${installationCard()}${externalCard()}${pinCard()}${ackCard()}
@@ -285,6 +288,121 @@ function connectorsCard() {
     </div>
   </section>`;
 }
+function mcpServersCard() {
+  const s = mcpServers,
+    d = s.draft,
+    existing = s.list.find((x) => x.id === s.editing);
+  return html`<section class=${classMap({ card: true, hidden: !s.available })} id="card-mcp-servers">
+    <div class="head">
+      <h2>MCP servers</h2>
+      <p>
+        Remote MCP servers whose tools agents can call. With per-user sign-in, each person connects their own account
+        the first time they use the server, and every call runs with their own access. Secrets are write-only and never
+        displayed. Applies org-wide.
+      </p>
+    </div>
+    <div class="body">
+      <div id="mcp-list" class=${s.list.length ? "" : "hint"}>${mcpRows()}</div>
+    </div>
+    <div
+      class=${classMap({ body: true, hidden: !s.editor })}
+      id="mcp-editor"
+      style="border-top: 1px solid var(--border, #2a2a2a); padding-top: 12px"
+    >
+      <div class="sc-form-head">
+        <p class="hint" id="mcp-form-title">
+          ${s.editing ? "Editing " + (existing?.name || s.editing) : "Add an MCP server"}
+        </p>
+        <span class=${"badge " + (s.editing ? "info" : "muted")}>${s.editing ? "Editing" : "New"}</span>
+      </div>
+      <label style="display: block; margin-bottom: 8px"
+        >ID
+        <input
+          type="text"
+          id="mcp-id"
+          .value=${d.id}
+          ?disabled=${!!s.editing}
+          @input=${(e: Event) => s.change("id", (e.target as HTMLInputElement).value.toLowerCase())}
+          autocomplete="off"
+          placeholder="gitlab"
+          style="width: 100%"
+      /></label>
+      <p class="field-hint">Prefixes the tool names, e.g. <code>${(d.id || "gitlab") + "_search"}</code>.</p>
+      <label style="display: block; margin-bottom: 8px"
+        >Name
+        <input
+          type="text"
+          id="mcp-name"
+          .value=${d.name}
+          @input=${(e: Event) => s.change("name", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder="GitLab"
+          style="width: 100%"
+      /></label>
+      <label style="display: block; margin-bottom: 8px"
+        >Server URL
+        <input
+          type="url"
+          id="mcp-url"
+          .value=${d.url}
+          @input=${(e: Event) => s.change("url", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder="https://gitlab.com/api/v4/mcp"
+          style="width: 100%"
+      /></label>
+      <label style="display: block; margin-bottom: 8px"
+        >Authentication
+        <select
+          id="mcp-auth"
+          style="width: 100%"
+          .value=${d.auth}
+          @change=${(e: Event) => s.change("auth", (e.target as HTMLSelectElement).value as McpAuthMode)}
+        >
+          ${MCP_AUTH_OPTIONS.map(([value, label]) => html`<option value=${value} ?selected=${d.auth === value}>${label}</option>`)}
+        </select></label
+      >
+      ${mcpAuthFields()}
+      <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; margin: 10px 0"
+        ><input
+          type="checkbox"
+          id="mcp-read-only"
+          style="width: auto; margin-top: 3px"
+          .checked=${d.readOnly}
+          @change=${(e: Event) => s.change("readOnly", (e.target as HTMLInputElement).checked)}
+        /><span
+          >Allow in read-only turns
+          <small class="field-hint" style="display: block"
+            >Only for servers without write tools. When checked, every tool of this server is offered even in turns that
+            must not change anything.</small
+          ></span
+        ></label
+      >
+      <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin-bottom: 10px"
+        ><input
+          type="checkbox"
+          id="mcp-enabled"
+          style="width: auto"
+          .checked=${d.enabled}
+          @change=${(e: Event) => s.change("enabled", (e.target as HTMLInputElement).checked)}
+        />
+        Enabled</label
+      >
+    </div>
+    <div class="foot">
+      <button type="button" id="mcp-add" class=${s.editor ? "btn hidden" : "btn"} @click=${() => openMcp()}>
+        + Add MCP server</button
+      ><button
+        class=${classMap({ btn: true, primary: true, hidden: !s.editor })}
+        id="mcp-save"
+        ?disabled=${s.saving}
+        @click=${() => s.save()}
+      >
+        ${s.editing ? "Save changes" : "Save server"}</button
+      ><button class=${s.editor ? "btn" : "btn hidden"} id="mcp-reset" @click=${() => s.reset()}>Cancel</button
+      ><span class=${"status " + s.tone} role="status" id="st-mcp-servers">${s.message}</span>
+    </div>
+  </section>`;
+}
 function installationCard() {
   const s = installation,
     d = s.data;
@@ -449,6 +567,154 @@ function connectorRows() {
         </div>`,
     )}
   </div>`;
+}
+const MCP_AUTH_OPTIONS: Array<[McpAuthMode, string]> = [
+  ["oauth-user", "Per-user sign-in (OAuth)"],
+  ["none", "None"],
+  ["bearer", "Shared bearer token"],
+  ["client-credentials", "Shared OAuth client credentials"],
+];
+const MCP_AUTH_LABEL: Record<string, string> = {
+  "oauth-user": "Per-user sign-in",
+  none: "No authentication",
+  bearer: "Shared token",
+  "client-credentials": "Shared client credentials",
+};
+function openMcp(server?: McpServerRow) {
+  mcpServers.edit(server);
+  document.getElementById(server ? "mcp-name" : "mcp-id")?.focus();
+  document
+    .getElementById("card-mcp-servers")
+    ?.scrollIntoView({ behavior: "smooth", block: server ? "nearest" : "start" });
+}
+function mcpCallback(id: string) {
+  return location.origin + "/v1/connectors/oauth/" + encodeURIComponent(id || "<id>") + "/callback";
+}
+function mcpAuthFields() {
+  const s = mcpServers,
+    d = s.draft,
+    existing = s.list.find((x) => x.id === s.editing);
+  if (d.auth === "oauth-user")
+    return html`<label style="display: block; margin-bottom: 8px"
+        >Client ID (optional)
+        <input
+          type="text"
+          id="mcp-client-id"
+          .value=${d.clientId}
+          @input=${(e: Event) => s.change("clientId", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder="Leave empty to register QM automatically"
+          style="width: 100%"
+      /></label>
+      <p class="field-hint" id="mcp-oauth-hint">
+        Empty: QM registers itself with the server (dynamic client registration). To use your own OAuth app, create a
+        public (non-confidential) client with callback URL <code id="mcp-callback">${mcpCallback(d.id)}</code>.
+      </p>
+      <label style="display: block; margin-bottom: 8px"
+        >OAuth issuer (optional)
+        <input
+          type="url"
+          id="mcp-issuer"
+          .value=${d.oauthIssuer}
+          @input=${(e: Event) => s.change("oauthIssuer", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder="Discovered from the server"
+          style="width: 100%"
+      /></label>
+      <label style="display: block; margin-bottom: 8px"
+        >Scopes (optional)
+        <input
+          type="text"
+          id="mcp-scopes"
+          .value=${d.oauthScopes}
+          @input=${(e: Event) => s.change("oauthScopes", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder="Space separated; discovered when empty"
+          style="width: 100%"
+      /></label>`;
+  if (d.auth === "bearer")
+    return html`<label style="display: block; margin-bottom: 8px"
+      >Bearer token
+      <input
+        type="password"
+        id="mcp-bearer"
+        .value=${d.bearerToken}
+        @input=${(e: Event) => s.change("bearerToken", (e.target as HTMLInputElement).value)}
+        autocomplete="off"
+        placeholder=${existing?.hasBearerToken ? "•••• set (leave empty to keep)" : "(write-only)"}
+        style="width: 100%"
+      />
+      <small class="field-hint" style="display: block"
+        >Everyone's calls use this token. Prefer a read-only, narrowly scoped one.</small
+      ></label
+    >`;
+  if (d.auth === "client-credentials")
+    return html`<label style="display: block; margin-bottom: 8px"
+        >Client ID
+        <input
+          type="text"
+          id="mcp-client-id"
+          .value=${d.clientId}
+          @input=${(e: Event) => s.change("clientId", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          style="width: 100%"
+      /></label>
+      <label style="display: block; margin-bottom: 8px"
+        >Client secret
+        <input
+          type="password"
+          id="mcp-client-secret"
+          .value=${d.clientSecret}
+          @input=${(e: Event) => s.change("clientSecret", (e.target as HTMLInputElement).value)}
+          autocomplete="off"
+          placeholder=${existing?.hasClientSecret ? "•••• set (leave empty to keep)" : "(write-only)"}
+          style="width: 100%"
+      /></label>`;
+  return html`<p class="field-hint">The server is called without credentials. Only use this for public servers.</p>`;
+}
+function mcpToolSummary(server: McpServerRow) {
+  const tools = mcpServers.toolsFor(server.id);
+  if (!server.enabled) return "Disabled";
+  if (server.auth === "oauth-user" && tools.every((t) => t.name.endsWith("_sign_in")))
+    return "Tools load after the first person signs in";
+  return tools.length + " tool" + (tools.length === 1 ? "" : "s");
+}
+function mcpRows() {
+  if (!mcpServers.list.length) return "No MCP servers configured. Add one below to give agents its tools.";
+  return repeat(
+    mcpServers.list,
+    (server) => server.id,
+    (server) =>
+      html`<div
+        class=${classMap({ "credential-row": true, "is-editing": server.id === mcpServers.editing })}
+        data-mcp-server=${server.id}
+      >
+        <div class="credential-main">
+          <div class="credential-title">
+            <strong>${server.name}</strong><span class="credential-slug">${server.id}</span>
+          </div>
+          <div class="hint">
+            ${server.url + (server.updatedBy ? " · by " + server.updatedBy : "") + (server.updatedAt ? " · " + new Date(server.updatedAt).toLocaleString() : "")}
+          </div>
+          <div class="credential-badges">
+            ${badge(server.enabled ? "Enabled" : "Disabled", server.enabled ? "ok" : "warn")}${badge(MCP_AUTH_LABEL[server.auth] || server.auth, server.auth === "oauth-user" ? "info" : "muted")}${server.readOnly ? badge("Read-only turns", "warn") : nothing}${badge(mcpToolSummary(server), "muted")}
+          </div>
+        </div>
+        <div class="credential-actions">
+          <button class="btn" type="button" @click=${() => openMcp(server)}>Edit</button
+          ><button class="btn" type="button" @click=${() => mcpServers.setEnabled(server, !server.enabled)}>
+            ${server.enabled ? "Disable" : "Enable"}</button
+          ><button
+            type="button"
+            class="btn compact rowbtn danger"
+            aria-label=${"Delete " + server.name}
+            @click=${() => mcpServers.remove(server)}
+          >
+            Delete
+          </button>
+        </div>
+      </div>`,
+  );
 }
 function connectorGuide() {
   const c = connectors.catalog.find((c) => c.provider === connectors.draft.provider);
