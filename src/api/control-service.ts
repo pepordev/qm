@@ -77,6 +77,7 @@ export interface CronCreateRequest {
   unfurlLinks?: boolean;
   session?: boolean;
   script?: CronScript;
+  env?: Record<string, string>;
   persona?: string | null;
 }
 
@@ -139,6 +140,7 @@ export interface CronPatchRequest {
   unfurlLinks?: boolean;
   session?: boolean;
   script?: CronScript | null;
+  env?: Record<string, string> | null;
 }
 
 export interface CronRunsRequest {
@@ -152,7 +154,7 @@ export interface CronRunsResult {
 }
 
 export const CRON_PATCH_NOTHING_TO_CHANGE =
-  "nothing to change — pass title, task, schedule, enabled, archived, unfurlLinks, session, or script";
+  "nothing to change — pass title, task, schedule, enabled, archived, unfurlLinks, session, script, or env";
 
 export const CRON_FIRE_NOTE_MAX_CHARS = 400;
 
@@ -379,7 +381,8 @@ function hasCronPatchField(req: CronPatchRequest): boolean {
     req.archived !== undefined ||
     req.unfurlLinks !== undefined ||
     req.session !== undefined ||
-    req.script !== undefined
+    req.script !== undefined ||
+    req.env !== undefined
   );
 }
 
@@ -440,6 +443,7 @@ function patchFromCronPatchRequest(
     ...(req.schedule !== undefined ? { schedule: withDefaultTimezone(req.schedule, capability) } : {}),
     ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
     ...(req.archived !== undefined ? { archived: req.archived } : {}),
+    ...(req.env !== undefined ? { env: req.env } : {}),
     ...(req.unfurlLinks !== undefined && before.destination
       ? { destination: withSlackUnfurlOption(before.destination, req.unfurlLinks) }
       : {}),
@@ -656,6 +660,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
         ...(typeof req.title === "string" ? { title: req.title } : {}),
         ...(destination ? { destination } : {}),
         ...(script ? { script } : {}),
+        ...(req.env ? { env: req.env } : {}),
       };
       const sessionRef = req.session === false ? undefined : conversationSessionRef(capability, ownerScopeId);
       if (sessionRef) input.sessionRef = sessionRef;
@@ -714,6 +719,8 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
       const adminOverOwner = !owner && (await asOrgAdmin(app, capability));
       if (req.script !== undefined && !owner && !adminOverOwner)
         return { ok: false, code: "forbidden", message: "only the cron's owner can change its script" };
+      if (req.env !== undefined && !owner && !adminOverOwner)
+        return { ok: false, code: "forbidden", message: "only the cron's owner can change its secrets" };
       if (req.script) {
         const script = cronScriptFrom(req.script, before, req);
         if (typeof script === "string") return { ok: false, code: "bad_request", message: script };
@@ -723,7 +730,15 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
       if (rewritesTask || patch.script) Object.assign(patch, await cronTaskRewrite(app, before, capability.actorId));
       if (!cronPatchChanges(before, patch)) return { ok: true, cron: before };
       try {
-        const cron = await app.updateCron(id, patch, capability, trialIn({ ...before, ...patch }, capability));
+        const cron = await app.updateCron(
+          id,
+          patch,
+          capability,
+          trialIn(
+            { ...before, ...patch, env: patch.env === undefined ? before.env : (patch.env ?? undefined) },
+            capability,
+          ),
+        );
         if (!cron) return { ok: false, code: "not_found", message: `no cron ${id}` };
         const changeSummary: string[] = [];
         if (req.runtime !== undefined) changeSummary.push("runtime");
@@ -735,6 +750,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
         if (req.archived !== undefined) changeSummary.push(`archived=${req.archived}`);
         if (req.unfurlLinks !== undefined) changeSummary.push(`unfurlLinks=${req.unfurlLinks}`);
         if (patch.script !== undefined) changeSummary.push("script");
+        if (patch.env !== undefined) changeSummary.push("secrets");
         if (req.session !== undefined)
           changeSummary.push(req.session ? "tied to a session" : "untied from its session");
         const detail: CronEditDetail = {

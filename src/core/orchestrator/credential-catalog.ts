@@ -175,7 +175,7 @@ export async function createCredentialCatalog(turn: CredentialCatalogTurn) {
     credentialDescriptions.push({ handle: credential.handle, ownerId, description, credentialId });
   };
   const authorizeServiceCredential = async (slug: string): Promise<void> => {
-    if (!serviceAllowed(slug)) throw new Error("Service is not approved for external Slack.");
+    if (!serviceAllowed(slug)) throw new Error(`Service credential is not allowed in this conversation: ${slug}`);
     if ((await aclGrantedServiceCredSlugs()).has(slug)) return;
     const supplied =
       orgWideAudience &&
@@ -355,7 +355,7 @@ export async function registerServiceCredentials(
     (record) => !isBackendCredential(record) && record.enabled && record.hasSecret && granted.has(record.slug),
   );
   const brokerSlugs = available
-    .filter((record) => record.delivery !== "env" && requestedHandles.includes(record.slug))
+    .filter((record) => record.delivery === "broker" && requestedHandles.includes(record.slug))
     .map((record) => record.slug)
     .sort();
   const personalGitHandles = async (): Promise<string[]> => {
@@ -372,7 +372,7 @@ export async function registerServiceCredentials(
       for (const slug of brokerSlugs) {
         await authorizeServiceCredential(slug);
         const record = current.find((candidate) => candidate.slug === slug);
-        if (!record?.enabled || !record.hasSecret || record.delivery === "env") {
+        if (!record?.enabled || !record.hasSecret || record.delivery !== "broker") {
           throw new Error(`Service credential is no longer available: ${slug}`);
         }
       }
@@ -409,8 +409,12 @@ export async function registerServiceCredentials(
   for (const credential of available) {
     const grantScope = granted.get(credential.slug);
     const lent = grantScope ? { grantScope } : {};
-    if (credential.delivery === "env") {
-      if ((!internalAudience && !external) || !credential.envKey) continue;
+    const envKeys =
+      credential.delivery === "secret"
+        ? Object.keys(input.credentialEnv ?? {}).filter((key) => input.credentialEnv![key] === credential.slug)
+        : [credential.envKey ?? ""].filter(Boolean);
+    if (credential.delivery !== "broker") {
+      if ((!internalAudience && !external) || !envKeys.length) continue;
       addCredential(
         {
           handle: credential.slug,
@@ -423,15 +427,15 @@ export async function registerServiceCredentials(
               !current?.enabled ||
               isBackendCredential(current) ||
               !current.secret ||
-              current.delivery !== "env" ||
+              current.delivery !== credential.delivery ||
               current.envKey !== credential.envKey
             ) {
               throw new Error(`Service credential is no longer available: ${credential.slug}`);
             }
-            return { env: [{ key: credential.envKey!, value: current.secret }] };
+            return { env: envKeys.map((key) => ({ key, value: current.secret })) };
           },
         },
-        `${credential.name}; env \`${credential.envKey}\``,
+        `${credential.name}; env ${envKeys.map((key) => `\`${key}\``).join(", ")}`,
         undefined,
         "Organization",
       );
@@ -453,8 +457,8 @@ export async function registerServiceCredentials(
 }
 
 export function registerBrokeredTools(catalog: CredentialCatalog): void {
-  const { tenant, deps, actor, scopeId, strictReadOnly, brokeredTools, addCredentialToCatalog } = catalog;
-  if (!strictReadOnly && actor.type === "internal") {
+  const { tenant, deps, input, actor, scopeId, strictReadOnly, brokeredTools, addCredentialToCatalog } = catalog;
+  if (!strictReadOnly && !input.credentialEnv && actor.type === "internal") {
     for (const tool of brokeredTools) {
       const broker = deps.layerBrokerFor?.(tool);
       if (!broker) continue;
@@ -559,4 +563,21 @@ export async function loadServiceCredentialGrants(turn: {
     grantedCredSlugs,
     appConnections,
   };
+}
+
+export function unavailableMappedSecret(
+  credentialEnv: Readonly<Record<string, string>>,
+  records: readonly PublicServiceCredential[],
+  granted: ServiceCredGrants,
+  internalAudience: boolean,
+): string | undefined {
+  for (const [envKey, slug] of Object.entries(credentialEnv)) {
+    const record = records.find((candidate) => candidate.slug === slug);
+    if (!record || record.delivery !== "secret" || !record.enabled || !record.hasSecret)
+      return `Secret "${slug}" for ${envKey} is missing or disabled.`;
+    if (!granted.has(slug)) return `Secret "${slug}" for ${envKey} is no longer shared with this job.`;
+    if (!internalAudience)
+      return `Secret "${slug}" for ${envKey} can't be used in a conversation with external guests.`;
+  }
+  return undefined;
 }

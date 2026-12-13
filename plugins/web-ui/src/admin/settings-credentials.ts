@@ -136,14 +136,15 @@ export class CredentialState extends SettingState {
   collect() {
     const d = this.draft;
     const env = d.delivery === "env";
+    const broker = d.delivery !== "env" && d.delivery !== "secret";
     const actor = this.original?.injection?.actor;
     const fixedHeaders = this.original?.injection?.headers;
     return {
       slug: d.slug.trim(),
       name: d.name.trim(),
-      delivery: env ? "env" : "broker",
+      delivery: broker ? "broker" : d.delivery,
       ...(env ? { envKey: d.envkey.trim() } : {}),
-      host: env ? "" : d.host.trim(),
+      host: broker ? d.host.trim() : "",
       ...(d.secret ? { secret: d.secret } : {}),
       injection: {
         ...(typeof actor === "boolean" ? { actor } : {}),
@@ -160,7 +161,7 @@ export class CredentialState extends SettingState {
         .map((x: string) => x.trim())
         .filter(Boolean),
       enabled: d.enabled,
-      deployments: env ? true : d.deployments,
+      deployments: broker ? d.deployments : true,
       grantees: this.grantees(),
       ...(this.editing && this.version != null ? { expectedUpdatedAt: this.version } : {}),
     };
@@ -172,7 +173,7 @@ export class CredentialState extends SettingState {
       if (!body.envKey) return "Env delivery needs an env var name.";
       if (!/^[A-Z][A-Z0-9_]*$/.test(body.envKey)) return "Env var must be UPPER_SNAKE_CASE.";
       if (body.envKey.startsWith("AGENT_")) return "AGENT_* env vars are reserved for the platform.";
-    } else if (!body.host) return "Host is required.";
+    } else if (body.delivery === "broker" && !body.host) return "Host is required.";
     if (!this.draft.org && !body.grantees.length) return "Add at least one person or choose org-wide access.";
     if (this.resolutionError) return this.resolutionError;
     const unsupported = body.grantees.find((g: string) => g.startsWith("group:") || /^personal:[^,]*:/.test(g));
@@ -186,10 +187,12 @@ export class CredentialState extends SettingState {
   }
   capability() {
     const d = this.draft;
-    const env = d.delivery === "env";
+    const secret = d.delivery === "secret";
+    const env = d.delivery === "env" || secret;
     const b = this.collect();
     const disabled = env ? "Disabled: never injected" : "Disabled: broker requests refused";
-    const envHost = d.envkey.trim() ? "Sandbox env $" + d.envkey.trim() : "Env var not set";
+    let envHost = d.envkey.trim() ? "Sandbox env $" + d.envkey.trim() : "Env var not set";
+    if (secret) envHost = "The env var each scheduled task maps it to";
     const brokerHost = d.host.trim() ? d.host.trim() + " and its subdomains" : "Not set";
     const brokerPaths = b.allowedPathPrefixes.length ? b.allowedPathPrefixes.join(", ") : "Any path on this host";
     const storedSecret = this.original?.hasSecret ? "Stored secret retained" : "Required before first save";
@@ -198,7 +201,9 @@ export class CredentialState extends SettingState {
       state: d.enabled ? "Enabled" : disabled,
       host: env ? envHost : brokerHost,
       auth: env
-        ? "Injected into the all-internal conversations it's shared with; rooms with externals get nothing"
+        ? (secret
+            ? "Injected only into scheduled tasks that map it"
+            : "Injected into the all-internal conversations it's shared with") + "; rooms with externals get nothing"
         : (d.header.trim() || "Authorization") + " header · prefix “" + (d.scheme || "Bearer") + "”",
       methods: env
         ? "None"
@@ -440,25 +445,28 @@ function credentialUsage(c: Data): { short: string; full: string } {
       (n ? " since " + new Date(c.usageSince).toLocaleString() : " in retained broker history"),
   };
 }
+function deliveryOf(c: Data): string {
+  return c.delivery || "broker";
+}
 function credentialFlags(c: Data) {
   const org = c.source === "deployment" || (c.grantees || []).some((g: string) => g.startsWith("org:"));
   return html`${c.enabled === false ? badge("Disabled", "warn") : null}${c.hasSecret ? null : badge("Secret missing", "err")}${
     !org ? badge(granteeCount(c.grantees || []), "muted") : null
-  }${c.delivery !== "env" && c.deployments === false ? badge("Not for apps", "muted") : null}`;
+  }${deliveryOf(c) === "broker" && c.deployments === false ? badge("Not for apps", "muted") : null}`;
 }
 function credentialRow(c: Data) {
   const deployment = c.source === "deployment";
   const usage = credentialUsage(c);
+  const metaByDelivery: Record<string, string> = { env: "$" + (c.envKey || "?"), secret: "Mapped per scheduled task" };
   const meta =
-    c.delivery === "env"
-      ? "$" + (c.envKey || "?")
-      : [
-          c.host,
-          c.allowedMethods?.length ? c.allowedMethods.join(", ") : "GET",
-          c.maxRequestsPerDay ? fmt(c.maxRequestsPerDay) + " requests per UTC day" : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
+    metaByDelivery[deliveryOf(c)] ??
+    [
+      c.host,
+      c.allowedMethods?.length ? c.allowedMethods.join(", ") : "GET",
+      c.maxRequestsPerDay ? fmt(c.maxRequestsPerDay) + " requests per UTC day" : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
   const body = html`<span class="cred-text">
       <span class="cred-name">${c.name || c.slug}<span class="credential-slug">${c.slug}</span></span>
       <span class="cred-meta">${meta}</span>
@@ -482,12 +490,17 @@ const credentialGroups: [string, string, (c: Data) => boolean][] = [
   [
     "Proxied services",
     "Called through the broker. The secret stays in core.",
-    (c) => c.source !== "deployment" && c.delivery !== "env",
+    (c) => c.source !== "deployment" && deliveryOf(c) === "broker",
   ],
   [
     "Sandbox environment",
     "Injected as an env var in the all-internal conversations they're shared with.",
     (c) => c.source !== "deployment" && c.delivery === "env",
+  ],
+  [
+    "Secrets",
+    "Injected only into the scheduled tasks that map them to an env var.",
+    (c) => c.source !== "deployment" && c.delivery === "secret",
   ],
   ["From the deployment", "Configured outside this page. Read-only here.", (c) => c.source === "deployment"],
 ];
@@ -579,13 +592,18 @@ const cdField = (
 ) =>
   formField(name, help, "sc-" + key, credentialState.draft[key] || "", (v) => credentialState.change(key, v), {
     ...o,
-    hidden: !!o.only && (o.only === "env") !== (credentialState.draft.delivery === "env"),
+    hidden: !!o.only && o.only !== (credentialState.draft.delivery || "broker"),
   });
 
 export function credentialsCard() {
   const s = credentialState;
-  const env = s.draft.delivery === "env";
+  const broker = s.draft.delivery !== "env" && s.draft.delivery !== "secret";
   const cap = s.capability();
+  const deliveryHelp: Record<string, string> = {
+    env: "Injected into the all-internal conversations it's shared with. Rooms with external guests get nothing.",
+    secret:
+      "Only scheduled tasks that map it to an env var get it, and those tasks get no other organization credential.",
+  };
   return html`<div class=${classMap({ "settings-stack": true, dirty: s.dirty })} id="card-service-credentials">
     <div id="sc-list" role="status" aria-live="polite" class=${credentialState.rows.length ? "" : "hint"}>
       ${credentialRows()}
@@ -617,12 +635,12 @@ export function credentialsCard() {
             >
               <option value="broker">Proxied by ${brandName()}</option>
               <option value="env">Sandbox environment variable</option>
+              <option value="secret">Secret for scheduled tasks</option>
             </select>
             <span class="form-help"
               >${
-                env
-                  ? "Injected into the all-internal conversations it's shared with. Rooms with external guests get nothing."
-                  : `${brandName()} adds the secret to outgoing requests. It never enters a sandbox.`
+                deliveryHelp[s.draft.delivery] ??
+                `${brandName()} adds the secret to outgoing requests. It never enters a sandbox.`
               }</span
             >
           </label>
@@ -632,12 +650,12 @@ export function credentialsCard() {
           ${cdField("host", "Host", "Hostname only, without https://.", { placeholder: "api.example.com", auto: "off", only: "broker" })}
           ${cdField("envkey", "Variable name", "UPPER_SNAKE_CASE. The skill reads this.", { placeholder: "EXAMPLE_API_KEY", auto: "off", only: "env" })}
           ${cdField("secret", "Secret", secretHint(), { placeholder: s.original?.hasSecret ? "••••••••  (unchanged)" : "Paste the key", type: "password", auto: "new-password", helpId: "sc-secret-hint" })}
-          <div class=${classMap({ "cd-row": true, hidden: env })}>
+          <div class=${classMap({ "cd-row": true, hidden: !broker })}>
             ${cdField("header", "Header", "Blank uses Authorization.", { placeholder: "Authorization" })}
             ${cdField("scheme", "Prefix", "Blank uses Bearer.", { placeholder: "Bearer" })}
           </div>
         </section>
-        <section class=${classMap({ "cd-section": true, hidden: env })}>
+        <section class=${classMap({ "cd-section": true, hidden: !broker })}>
           <h3>Allowed requests</h3>
           ${cdField("methods", "Methods", "Comma-separated. Blank allows GET only.", { placeholder: "GET, POST" })}
           <label class="form-field">
@@ -657,7 +675,7 @@ export function credentialsCard() {
           <div class="settings-card">
             ${switchField("sc-enabled", "Enabled", "", s.draft.enabled !== false, (on) => s.change("enabled", on))}
             ${
-              env
+              !broker
                 ? null
                 : switchField(
                     "sc-deployments",

@@ -35,6 +35,7 @@ import { linkedChanges, notifyLinkedCronPause, withSharing } from "./app-cron-sh
 import { validateUserSchedule } from "../cron/schedule.ts";
 import { editableIn, SLACK, threadTargetIn } from "../surfaces/registry.ts";
 import { trialBeforeSave } from "../cron/script.ts";
+import { cronEnvProblem } from "../cron/env.ts";
 
 import type { App, AppDeps, CronEditor, ReachNowResult } from "./app-types.ts";
 import { CONTEXT_REQUEST_EXPIRY_MS } from "./app-types.ts";
@@ -225,6 +226,8 @@ export function createMessagingMethods(
       const input = shapeTrigger("cron", proposed);
       await validateRuntime(input);
       validateUserSchedule(input.schedule);
+      const envProblem = await cronEnvProblem(deps.serviceCreds, input.env);
+      if (envProblem) throw new Error(envProblem);
       await trialBeforeSave(input.script, input.schedule, trial);
       const cron = await deps.crons.create(input);
       auditCron("cron_create", cron, { actorId: cron.createdBy, botActor: cron.botActor });
@@ -276,6 +279,8 @@ export function createMessagingMethods(
           message: patch.message === undefined ? before.message : (patch.message ?? undefined),
         });
       if (patch.schedule) validateUserSchedule(patch.schedule);
+      const envProblem = await cronEnvProblem(deps.serviceCreds, patch.env);
+      if (envProblem) throw new Error(envProblem);
       await trialBeforeSave(patch.script, patch.schedule, trial);
       const linked = linkedChanges(before, patch);
       const edited = Object.keys(linked).length > 0;

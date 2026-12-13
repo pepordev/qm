@@ -296,6 +296,7 @@ import {
   registerConnectorCredentials,
   registerKeychainCredentials,
   registerServiceCredentials,
+  unavailableMappedSecret,
 } from "./orchestrator/credential-catalog.ts";
 import { createSurfaceToolDeps, resolveRunPosts, type SpineState } from "../surfaces/surface-tools.ts";
 import { createAttachStaging } from "./orchestrator/attach-tool.ts";
@@ -558,10 +559,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const external = surfaceOrigin?.audience === "external";
       if (external && input.swarm) return { status: "refused", reason: "External Slack cannot delegate to a swarm." };
       const externalServices = new Set(external ? surfaceOrigin.access.serviceCredentials : []);
+      const mappedSecrets = input.credentialEnv ? new Set(Object.values(input.credentialEnv)) : undefined;
       const serviceAllowed = (slug: string): boolean =>
-        !external ||
-        (externalServices.has(slug) &&
-          (deps.externalSlackPolicies?.[surfaceOrigin.author.account]?.serviceCredentials.includes(slug) ?? false));
+        (!mappedSecrets || mappedSecrets.has(slug)) &&
+        (!external ||
+          (externalServices.has(slug) &&
+            (deps.externalSlackPolicies?.[surfaceOrigin.author.account]?.serviceCredentials.includes(slug) ?? false)));
       if (
         !deps.swarms &&
         (input.swarm || input.surface === "swarm" || input.conversation.threadRef.startsWith("swarm:"))
@@ -1297,6 +1300,10 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         strictReadOnly,
         serviceAllowed,
       });
+      const unavailableSecret = input.credentialEnv
+        ? unavailableMappedSecret(input.credentialEnv, serviceCredRecords, grantedCredSlugs, internalAudience)
+        : undefined;
+      if (unavailableSecret) throw new NonRetryableTurnError(unavailableSecret);
       const visibleSkillsForTurn = createSkillScreen({
         deps,
         input,

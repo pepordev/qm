@@ -494,6 +494,7 @@ export function createTurnMethods(
         ...(req.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
         ...(req.cronScript && origin.kind === "automation" ? { cronScript: req.cronScript } : {}),
         ...(req.cronScriptTrial && origin.kind === "automation" ? { cronScriptTrial: true } : {}),
+        ...(req.credentialEnv && origin.kind === "automation" ? { credentialEnv: req.credentialEnv } : {}),
         ...(req.infrequentCron && origin.kind === "automation" ? { infrequentCron: true } : {}),
         ...(req.personaId &&
         ((origin.kind === "automation" && ["cron", "webhook", "loop"].includes(req.surface)) ||
