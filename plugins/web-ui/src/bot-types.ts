@@ -40,6 +40,7 @@ export interface PersonaDetail extends PersonaView {
   credentials: Array<{ grantId: string; service: string; ownerId: string }>;
   skills?: Array<{ id: string; name: string; description: string }>;
   webhooks?: Array<{ id: string; title?: string; action: string; enabled: boolean; lastFiredAt?: number }>;
+  apps?: Array<{ id: string; name?: string; displayName?: string; status: string; public: boolean; webUrl?: string }>;
 }
 
 export type Flash = string | TemplateResult;

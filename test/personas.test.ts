@@ -2200,3 +2200,48 @@ test("persona detail lists the bot's own webhooks, not personal ones", async () 
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+test("persona detail lists the apps the bot owns, not personal ones", async () => {
+  const { built, personas } = setup();
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  const home = scopeId("persona", ada.id);
+  const seen: unknown[] = [];
+  const app = (id: string, name: string, ownerScopeId: string) =>
+    ({
+      id,
+      name,
+      ownerScopeId,
+      createdBy: ALICE,
+      status: "running",
+      public: false,
+      versions: [],
+      permission: "manage",
+    }) as never;
+  built.app.listAppsForViewer = async (_tenant, viewer) => {
+    seen.push(viewer.actorId);
+    return [
+      app("a2", "zeta-status", home),
+      app("a1", "alice-site", scopeId("personal", ALICE)),
+      app("a3", "ada-status", home),
+    ];
+  };
+  const server = createInsecureTestServer(built.app, testCore(built));
+  server.listen(0);
+  try {
+    const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+    const r = await fetch(`${base}/v1/personas/${ada.id}?principalId=${ALICE}`);
+    const { persona } = (await r.json()) as {
+      persona: { apps: Array<{ id: string; name?: string; versions?: unknown }> };
+    };
+    assert.deepEqual(
+      persona.apps.map((a) => [a.id, a.name, "versions" in a]),
+      [
+        ["a3", "ada-status", false],
+        ["a2", "zeta-status", false],
+      ],
+    );
+    assert.deepEqual(seen, [ALICE], "apps are listed as the viewer sees them");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

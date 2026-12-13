@@ -134,12 +134,13 @@ async function getPersona(ctx: ApiCtx): Promise<void> {
   if (result.status !== "ok") return respond(ctx, result, "persona");
   const home = scopeId("persona", result.value.id);
   const viewer = ctx.capability ?? { actorId: principalId };
-  const [access, visibleSkills, cronsMap, pinnedMap, visibleWebhooks] = await Promise.all([
+  const [access, visibleSkills, cronsMap, pinnedMap, visibleWebhooks, visibleApps] = await Promise.all([
     labelPersonaAccess(ctx, principalId, result.value.access),
     ctx.app.listVisibleSkills(principalId, isOwnScopeBotWork(ctx.capability)),
     cronsByPersona(ctx, personas, principalId, scope, new Set([result.value.id])),
     ctx.app.listScopePinsBatch(tenantOf(ctx), [home], viewer),
     ctx.deps.control.listWebhooks(viewer),
+    ctx.app.listAppsForViewer(tenantOf(ctx), viewer),
   ]);
   const skills = visibleSkills
     .flatMap((row) => row.shadowed.concat(row.skill ?? []))
@@ -158,9 +159,22 @@ async function getPersona(ctx: ApiCtx): Promise<void> {
       createdAt,
       lastFiredAt,
     }));
+  const apps = visibleApps
+    .filter((app) => app.ownerScopeId === home)
+    .map(({ id, name, displayName, icon, status, public: isPublic, webUrl, updatedAt }) => ({
+      id,
+      name,
+      displayName,
+      icon,
+      status,
+      public: isPublic,
+      webUrl,
+      updatedAt,
+    }))
+    .sort((a, b) => (a.displayName ?? a.name ?? a.id).localeCompare(b.displayName ?? b.name ?? b.id));
   respond(
     ctx,
-    { status: "ok", value: { ...result.value, access, skills, crons, webhooks, pinnedSessions } },
+    { status: "ok", value: { ...result.value, access, skills, crons, webhooks, apps, pinnedSessions } },
     "persona",
   );
 }

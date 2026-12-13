@@ -23,6 +23,7 @@ import { openSkillById } from "./skills";
 import { cronTitle, openCronById } from "./crons";
 import { drawFiles, openFilesOwnedBy } from "./files";
 import { openWebhookById } from "./webhooks";
+import { openAppById } from "./apps-page";
 import {
   BOT_STATE_LABELS,
   botAvatarTpl,
@@ -77,6 +78,11 @@ function openPersonaSkill(skillId: string): void {
 function openPersonaWebhook(webhookId: string): void {
   openWebhookById(webhookId);
   switchView("webhooks");
+}
+
+function openPersonaApp(appId: string): void {
+  openAppById(appId);
+  switchView("apps");
 }
 
 function openPersonaCron(cronId: string): void {
@@ -463,6 +469,7 @@ function manageDeps(): ManageDeps {
     openSkill: openPersonaSkill,
     openCron: openPersonaCron,
     openWebhook: openPersonaWebhook,
+    openApp: openPersonaApp,
     backToList,
     iconNotice,
     setNotice: (msg) => {

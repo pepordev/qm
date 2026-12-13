@@ -48,6 +48,7 @@ let accessError = false;
 let confirmExposure = "";
 let teams: Array<{ id: string; scopeId: string; name: string; memberCount: number }> = [];
 let access = defaultAccess();
+let personaApps: Array<{ id: string; name?: string; displayName?: string; status: string; public: boolean }> = [];
 let shareReply: Record<string, unknown> | null = null;
 let personaPins: Record<
   string,
@@ -171,6 +172,7 @@ const { vite, dom, close } = await browserEnv({
           ...patch,
           access,
           pinnedSessions: personaPins[found.id] ?? [],
+          apps: personaApps,
           version: patch ? ++personaVersion : personaVersion,
           credentials: [{ grantId: "g-1", service: "github", ownerId: "tester" }],
         },
@@ -443,10 +445,28 @@ test("a reader can add bots but cannot edit other access", async () => {
     Skills: { actions: [], items: [] },
     Crons: { actions: ["New cron"], items: [] },
     Webhooks: { actions: ["New webhook"], items: [] },
+    Apps: { actions: [], items: [] },
     "Channels and groups": { actions: [], items: ["#design"] },
     "Who has access": { actions: ["Add bots"], items: ["You"] },
   });
   assert.equal(main.querySelector(".persona-item-remove"), null);
+});
+
+test("the bot page lists the apps the bot owns", async () => {
+  personaApps = [{ id: "app-1", name: "adp-status", displayName: "ADP status", status: "running", public: false }];
+  try {
+    const { main } = await openPersonaPage("Cy");
+    const section = [...main.querySelectorAll(".persona-section")].find(
+      (s) => s.querySelector("h3")?.textContent?.trim() === "Apps",
+    )!;
+    assert.deepEqual(
+      [...section.querySelectorAll(".persona-skill-name")].map((n) => n.textContent?.trim()),
+      ["ADP status"],
+    );
+    assert.match(section.textContent ?? "", /running/);
+  } finally {
+    personaApps = [];
+  }
 });
 
 test("a channel or group with no name and no conversation here is named as the rest of the UI names it", async () => {
