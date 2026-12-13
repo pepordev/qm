@@ -5,14 +5,9 @@ import {
   type McpServerApp,
   type McpServerAuthMode,
 } from "../../../mcp/mcp-server-store.ts";
-import { isAccountType, oauthCallbackUrl, PROVIDERS } from "../../../connectors/oauth.ts";
-import {
-  discoverOAuth,
-  httpsUrl,
-  parseScopes,
-  registerPublicClient,
-  type DiscoveredOAuth,
-} from "../../../mcp/oauth-discovery.ts";
+import { isAccountType, PROVIDERS } from "../../../connectors/oauth.ts";
+import { discoverOAuth, httpsUrl, parseScopes, type DiscoveredOAuth } from "../../../mcp/oauth-discovery.ts";
+import { mcpOAuthRedirectUri, setupOAuthUserServer, type OAuthUserSetup } from "../../../mcp/mcp-oauth-setup.ts";
 import { errMessage } from "../../../util/errors.ts";
 import { sendJson } from "../../http.ts";
 import type { ApiCtx } from "../route.ts";
@@ -130,7 +125,11 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   if (oauthUser && PROVIDERS[id]) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: `id ${id} is reserved by a built-in connector` });
   }
-  const credentialScope = oauthUser ? "per-user" : (b.credentialScope ?? "shared");
+  const given = Object.fromEntries(Object.entries(body).filter(([, v]) => v != null && v !== "")) as typeof body & {
+    oauthIssuer?: unknown;
+  };
+  const inherited = existing?.auth === "oauth-user" && !oauthUser ? given : b;
+  const credentialScope = oauthUser ? "per-user" : (inherited.credentialScope ?? "shared");
   if (credentialScope !== "shared" && credentialScope !== "per-user") {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "credentialScope must be shared or per-user" });
   }
@@ -158,7 +157,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       message: "apps must be a list of { toolkit, name, connectUrl (HTTPS) }",
     });
   }
-  const credentialHost = b.credentialHost ?? (oauthUser ? parsed.hostname : undefined);
+  const credentialHost = inherited.credentialHost ?? (oauthUser ? parsed.hostname : undefined);
   if (
     oauthUser &&
     typeof credentialHost === "string" &&
@@ -176,8 +175,6 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       return sendJson(ctx.res, 400, { error: "bad_request", message: `${field} must be an HTTPS URL` });
     }
   }
-  let oauthAuthorizeUrl = httpsUrl(b.oauthAuthorizeUrl);
-  let oauthTokenUrl = httpsUrl(b.oauthTokenUrl);
   const credentialAccountType = b.credentialAccountType ?? "default";
   if (!isAccountType(credentialAccountType)) {
     return sendJson(ctx.res, 400, {
@@ -198,10 +195,69 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   if (credentialScope === "per-user" && parsed.protocol !== "https:") {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "per-user credentials require HTTPS" });
   }
-  if (oauthUser && (!oauthAuthorizeUrl || !oauthTokenUrl)) {
-    const found = await discover();
-    oauthAuthorizeUrl ??= found.authorize;
-    oauthTokenUrl ??= found.token;
+  let oauth: OAuthUserSetup | undefined;
+  if (oauthUser) {
+    const oauthIssuer = httpsUrl(given.oauthIssuer);
+    const issuerChanged = !!oauthIssuer && oauthIssuer !== existing?.oauthIssuer;
+    const reuse = existing?.auth === "oauth-user" && existing.url === url && !issuerChanged ? existing : undefined;
+    const suppliedClientId =
+      typeof given.clientId === "string" && given.clientId.trim() ? given.clientId.trim() : undefined;
+    const clientId =
+      suppliedClientId && !(issuerChanged && suppliedClientId === existing?.clientId)
+        ? suppliedClientId
+        : reuse?.clientId;
+    const authorizeUrl = httpsUrl(given.oauthAuthorizeUrl) ?? reuse?.oauthAuthorizeUrl;
+    const tokenUrl = httpsUrl(given.oauthTokenUrl) ?? reuse?.oauthTokenUrl;
+    const issuer = oauthIssuer ?? reuse?.oauthIssuer;
+    const scopes = parseScopes(given.oauthScopes) ?? reuse?.oauthScopes;
+    if (clientId && !oauthIssuer) {
+      let oauthAuthorizeUrl = authorizeUrl;
+      let oauthTokenUrl = tokenUrl;
+      if (!oauthAuthorizeUrl || !oauthTokenUrl) {
+        await discover();
+        oauthAuthorizeUrl ??= discovered?.authorize;
+        oauthTokenUrl ??= discovered?.token;
+      }
+      if (!oauthAuthorizeUrl || !oauthTokenUrl) {
+        return sendJson(ctx.res, 400, {
+          error: "bad_request",
+          message:
+            "oauth-user auth requires clientId plus HTTPS oauthAuthorizeUrl and oauthTokenUrl, or OAuth metadata to discover them" +
+            (discovered?.errors.length ? ` (discovery: ${discovered.errors.join("; ")})` : ""),
+        });
+      }
+      oauth = {
+        clientId,
+        ...(clientId === reuse?.clientId && reuse.clientSecret ? { clientSecret: reuse.clientSecret } : {}),
+        ...(issuer ? { oauthIssuer: issuer } : {}),
+        oauthAuthorizeUrl,
+        oauthTokenUrl,
+        oauthScopes: scopes ?? discovered?.scopes ?? [],
+      };
+    } else {
+      try {
+        oauth = await setupOAuthUserServer(
+          {
+            url,
+            ...(clientId ? { clientId } : {}),
+            ...(issuer ? { oauthIssuer: issuer } : {}),
+            ...(authorizeUrl ? { oauthAuthorizeUrl: authorizeUrl } : {}),
+            ...(tokenUrl ? { oauthTokenUrl: tokenUrl } : {}),
+            oauthScopes: scopes ?? [],
+          },
+          {
+            clientName: "QM",
+            ...(ctx.deps.publicUrl ? { redirectUri: mcpOAuthRedirectUri(ctx.deps.publicUrl, id) } : {}),
+            ...(ctx.deps.mcpOAuthFetch ? { fetchImpl: ctx.deps.mcpOAuthFetch } : {}),
+          },
+        );
+      } catch (e) {
+        return sendJson(ctx.res, 400, {
+          error: "bad_request",
+          message: `oauth-user: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
   }
   const server: McpServer = {
     id,
@@ -211,14 +267,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     credentialScope,
     ...(credentialScope === "per-user" ? { credentialHost, credentialAccountType } : {}),
     ...(auth === "bearer" ? { bearerToken: b.bearerToken } : {}),
-    ...(oauthUser
-      ? {
-          clientId: typeof b.clientId === "string" ? b.clientId.trim() : undefined,
-          oauthAuthorizeUrl,
-          oauthTokenUrl,
-          oauthScopes: parseScopes(b.oauthScopes) ?? discovered?.scopes ?? [],
-        }
-      : {}),
+    ...oauth,
     ...(auth === "client-credentials"
       ? {
           clientId: b.clientId,
@@ -245,24 +294,6 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     return sendJson(ctx.res, 400, {
       error: "bad_request",
       message: "client-credentials auth requires clientId and clientSecret",
-    });
-  }
-  const callbacks = [...new Set([ctx.deps.publicUrl, ctx.deps.portalUrl].filter((u): u is string => !!u))].map((base) =>
-    oauthCallbackUrl(base, id),
-  );
-  if (oauthUser && !server.clientId && callbacks.length) {
-    const found = await discover();
-    if (found.registrable)
-      server.clientId = await registerPublicClient(found.registrable, callbacks).catch(
-        (e) => void found.errors.push(`dynamic registration: ${errMessage(e)}`),
-      );
-  }
-  if (oauthUser && (!server.clientId || !server.oauthAuthorizeUrl || !server.oauthTokenUrl)) {
-    return sendJson(ctx.res, 400, {
-      error: "bad_request",
-      message:
-        "oauth-user auth needs a clientId when the server offers no dynamic client registration, plus HTTPS oauthAuthorizeUrl and oauthTokenUrl, or OAuth metadata to discover them" +
-        (discovered?.errors.length ? ` (discovery: ${discovered.errors.join("; ")})` : ""),
     });
   }
   let toolNames: string[] | undefined;

@@ -23,6 +23,7 @@ export interface McpServer {
   bearerToken?: string;
   clientId?: string;
   clientSecret?: string;
+  oauthIssuer?: string;
   oauthAuthorizeUrl?: string;
   oauthTokenUrl?: string;
   oauthScopes?: string[];
