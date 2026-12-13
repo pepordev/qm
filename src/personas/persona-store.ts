@@ -93,6 +93,7 @@ export interface PersonaStore {
     relay?: ScopeId,
   ): Promise<{ id: string; direct: boolean } | undefined>;
   ownerGrants(): Promise<Array<{ personaId: string; scopeId: ScopeId | null }>>;
+  summariesIn(tenant: Tenant): Promise<PersonaSummary[]>;
   addOwner(id: string, owner: ScopeId, by: string): Promise<void>;
   neverIconed(tenant: Tenant): Promise<Persona[]>;
   fillIcon(tenant: Tenant, id: string, icon: Icon): Promise<boolean>;
@@ -119,6 +120,12 @@ const NEVER_ICONED = `p.icon IS NULL
   AND NOT EXISTS (SELECT 1 FROM persona_versions v WHERE v.persona_id = p.id AND v.icon IS NOT NULL)`;
 
 const ms = (value: unknown): number => new Date(value as string).getTime();
+
+const toSummary = (r: Rows[number]): PersonaSummary => ({
+  id: r.id as string,
+  name: r.name as string,
+  description: r.description as string,
+});
 
 function toPersona(r: Rows[number]): Persona {
   return {
@@ -387,7 +394,13 @@ export function createPostgresPersonaStore(connectionString: string, opts: { id?
            JOIN personas p ON p.tenant_id = $1 AND p.id = a.persona_id ORDER BY lower(p.name), p.id`,
         [tenant.id, [...new Set(grantees)]],
       );
-      return rows.map((r) => ({ id: r.id as string, name: r.name as string, description: r.description as string }));
+      return rows.map(toSummary);
+    },
+    async summariesIn(tenant) {
+      const rows = await pg
+        .forTenant(tenant)
+        .q("SELECT id, name, description FROM personas WHERE tenant_id = $1 ORDER BY lower(name), id", [tenant.id]);
+      return rows.map(toSummary);
     },
     async consultation(tenant, ref, sources, relay) {
       const id = ref.startsWith("persona:") ? ref.slice("persona:".length) : ref;

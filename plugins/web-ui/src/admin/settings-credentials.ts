@@ -17,6 +17,7 @@ export class CredentialState extends SettingState {
   loading = true;
   directory: Data[] = [];
   channels: Data[] = [];
+  personas: Data[] = [];
   scopes: Data[] = [];
   scope = "";
   editing: string | null = null;
@@ -121,7 +122,7 @@ export class CredentialState extends SettingState {
     this.resolutionError = "";
     if (this.draft.org) return [this.scope];
     return this.selected.map((id) => {
-      if (/^(personal|team|org|channel|group):/.test(id)) return id;
+      if (/^(personal|team|org|channel|group|persona):/.test(id)) return id;
       const q = id.toLowerCase();
       const exact = this.directory.filter((m) => m.principalId.toLowerCase() === q || m.slackId?.toLowerCase() === q);
       if (exact.length === 1) return "personal:" + exact[0].principalId;
@@ -197,7 +198,7 @@ export class CredentialState extends SettingState {
       state: d.enabled ? "Enabled" : disabled,
       host: env ? envHost : brokerHost,
       auth: env
-        ? "Injected into all-internal conversations; rooms with externals get nothing"
+        ? "Injected into the all-internal conversations it's shared with; rooms with externals get nothing"
         : (d.header.trim() || "Authorization") + " header · prefix “" + (d.scheme || "Bearer") + "”",
       methods: env
         ? "None"
@@ -217,6 +218,10 @@ function label(grantee: string) {
     const name = credentialState.channels.find((c) => "channel:" + c.channelId === grantee)?.name;
     return name ? "#" + name.replace(/^#/, "") + " (" + grantee + ")" : grantee;
   }
+  if (grantee.startsWith("persona:")) {
+    const name = credentialState.personas.find((p) => "persona:" + p.id === grantee)?.name;
+    return name ? name + " (bot)" : grantee;
+  }
   const id = grantee.startsWith("personal:") ? scopePerson(grantee) : grantee;
   const member = credentialState.directory.find((m) => m.principalId === id || m.slackId === id);
   return member ? member.displayName + " (" + id + ")" : grantee;
@@ -229,6 +234,7 @@ function show(view: AdminPage, data: Data) {
   Object.assign(s, {
     directory: data.directoryMembers || [],
     channels: data.directoryChannels || [],
+    personas: data.directoryPersonas || [],
     scope: view.orgScope,
     listMessage: "",
     listRetry: false,
@@ -480,7 +486,7 @@ const credentialGroups: [string, string, (c: Data) => boolean][] = [
   ],
   [
     "Sandbox environment",
-    "Injected as an env var in all-internal conversations.",
+    "Injected as an env var in the all-internal conversations they're shared with.",
     (c) => c.source !== "deployment" && c.delivery === "env",
   ],
   ["From the deployment", "Configured outside this page. Read-only here.", (c) => c.source === "deployment"],
@@ -520,6 +526,9 @@ function pickerRows() {
       !selected.includes(c.scopeId) &&
       (!q || [c.scopeId, c.label || ""].some((v) => v.toLowerCase().includes(q))),
   );
+  const bots = s.personas.filter(
+    (p) => !selected.includes("persona:" + p.id) && (!q || [p.id, p.name].some((v) => v.toLowerCase().includes(q))),
+  );
   const item = (id: string, label: string, checked: boolean) =>
     html`<div
       class="sc-picker-item"
@@ -545,7 +554,12 @@ function pickerRows() {
       ? html`<div class="sc-picker-group">Channels</div>
           ${channels.slice(0, 15).map((c) => item(c.scopeId, c.label ? "#" + c.label.replace(/^#/, "") + " (" + c.scopeId + ")" : c.scopeId, false))}`
       : null
-  }${channels.length > 15 ? html`<div class="sc-picker-more">${"…" + (channels.length - 15) + " more channels — keep typing"}</div>` : null}`;
+  }${channels.length > 15 ? html`<div class="sc-picker-more">${"…" + (channels.length - 15) + " more channels — keep typing"}</div>` : null}${
+    bots.length
+      ? html`<div class="sc-picker-group">Bots</div>
+          ${bots.map((p) => item("persona:" + p.id, p.name + " (bot)", false))}`
+      : null
+  }`;
 }
 
 const capabilityRows = [
@@ -673,7 +687,7 @@ export function credentialsCard() {
                   value="people"
                   .checked=${!s.draft.org}
                   @change=${() => s.change("org", false)}
-                /><span>Specific people or channels</span></label
+                /><span>Specific people, channels or bots</span></label
               >
             </div>
           </div>
@@ -699,7 +713,7 @@ export function credentialsCard() {
                         s.picker = false;
                         s.render();
                       }, 150)}
-                    placeholder="Search people or channels"
+                    placeholder="Search people, channels or bots"
                     autocomplete="off"
                     spellcheck="false"
                   />
