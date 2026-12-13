@@ -32,6 +32,7 @@ export interface CachedMessage extends SurfaceKey {
   deleted?: boolean;
   deletedAt?: number;
   handled?: boolean;
+  senderGated?: boolean;
   ambientClaimed?: boolean;
   memoryClaimed?: boolean;
   createdAt: number;
@@ -74,6 +75,7 @@ export interface IngestEvent extends SurfaceKey {
   deleted?: boolean;
   handled?: boolean;
   ambientClaimed?: boolean;
+  senderGated?: boolean;
   createdAt?: number;
   files?: Array<{ fileId: string; name?: string; title?: string; size?: number; mimetype?: string }>;
   members?: string[];

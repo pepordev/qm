@@ -19,6 +19,7 @@ export interface Mirror {
       editedAt?: number;
       handled?: boolean;
       ambientClaimed?: boolean;
+      senderGated?: boolean;
       containerName?: string;
       kind?: "channel" | "dm" | "group";
     },
@@ -38,6 +39,7 @@ export function slackMessageToIngestEvent(
     editedAt?: number;
     handled?: boolean;
     ambientClaimed?: boolean;
+    senderGated?: boolean;
     containerName?: string;
     kind?: "channel" | "dm" | "group";
     siblings?: readonly BotIdentity[];
@@ -79,6 +81,7 @@ export function slackMessageToIngestEvent(
       : {}),
     ...(opts.handled ? { handled: true } : {}),
     ...(opts.ambientClaimed ? { ambientClaimed: true } : {}),
+    ...(opts.senderGated ? { senderGated: true } : {}),
     ...(opts.containerName ? { containerName: opts.containerName } : {}),
     ...(opts.kind ? { kind: opts.kind } : {}),
   };
@@ -135,6 +138,7 @@ export function createMirror(deps: {
       editedAt?: number;
       handled?: boolean;
       ambientClaimed?: boolean;
+      senderGated?: boolean;
       containerName?: string;
       kind?: "channel" | "dm" | "group";
     } = {},
