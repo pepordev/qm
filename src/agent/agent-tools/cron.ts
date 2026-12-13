@@ -30,6 +30,7 @@ interface CronLike {
   destination?: { type: string; target: string };
   lastFireNote?: { text: string; at: number; by?: string };
   script?: { command: string };
+  env?: Record<string, string>;
   botActor?: boolean;
   loopId?: string;
   sharedFrom?: string;
@@ -64,11 +65,17 @@ function fmtCronLine(c: CronLike, preview = false): string {
       : "";
   const runtime = c.runtime ? `\n    runtime: ${formatCronRuntime(c.runtime)}` : "";
   const script = c.script && !preview ? `\n    script: ${c.script.command}` : "";
+  const env =
+    c.env && !preview
+      ? `\n    secrets: ${Object.entries(c.env)
+          .map(([key, slug]) => `${key}=${slug}`)
+          .join(", ")}`
+      : "";
   const authority =
     !preview && c.botActor
       ? `\n    bot-made: bot work made or edited this ${c.loopId ? "loop" : "cron"}, so it carries no person's authority; its owner can recreate it to run it as themselves`
       : "";
-  return `${c.id}${c.title ? ` "${c.title}"` : ""} — ${fmtCronSchedule(c)}${dest}${state}${next}${what ? `\n    ${what}` : ""}${runtime}${script}${authority}${preview ? "" : fmtSharing(c)}${note}`;
+  return `${c.id}${c.title ? ` "${c.title}"` : ""} — ${fmtCronSchedule(c)}${dest}${state}${next}${what ? `\n    ${what}` : ""}${runtime}${script}${env}${authority}${preview ? "" : fmtSharing(c)}${note}`;
 }
 
 function fmtCronCreated(r: {
@@ -229,6 +236,12 @@ export function cronTools(kit: ToolKit) {
           { description: "create/patch: the task cron's script (patch replaces; null removes)." },
         ),
       ),
+      env: Type.Optional(
+        Type.Union([Type.Null(), Type.Record(Type.String(), Type.String())], {
+          description:
+            'create/patch: org secrets this cron gets, as {"ENV_VAR": "secret-slug"} (patch replaces; null removes). Its runs can then use only these org credentials, each named as a handle like any other.',
+        }),
+      ),
       persona: Type.Optional(
         Type.Union([Type.Null(), Type.String()], {
           description:
@@ -288,6 +301,7 @@ export function cronTools(kit: ToolKit) {
             ...(params.unfurlLinks !== undefined ? { unfurlLinks: params.unfurlLinks } : {}),
             ...(params.session !== undefined ? { session: params.session } : {}),
             ...(params.script ? { script: params.script } : {}),
+            ...(params.env ? { env: params.env } : {}),
             ...(params.persona !== undefined ? { persona: params.persona } : {}),
           });
           if (isUnavailable(r)) return unavailable(callId, "cron");
@@ -391,6 +405,7 @@ export function cronTools(kit: ToolKit) {
             ...(params.unfurlLinks !== undefined ? { unfurlLinks: params.unfurlLinks } : {}),
             ...(params.session !== undefined ? { session: params.session } : {}),
             ...(params.script !== undefined ? { script: params.script } : {}),
+            ...(params.env !== undefined ? { env: params.env } : {}),
           });
           if (isUnavailable(r)) return unavailable(callId, "cron");
           if (!r.ok) return recordResult(callId, { tool: "cron", error: r.code }, text(`[error] ${r.message}`), true);

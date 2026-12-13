@@ -59,6 +59,7 @@ export interface Cron extends TriggerBase {
   createdAt: number;
   sessionRef?: string;
   script?: CronScript;
+  env?: Record<string, string>;
   sharedFrom?: string;
   forkedAt?: number;
 
