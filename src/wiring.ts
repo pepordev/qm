@@ -263,7 +263,19 @@ import { createModalSandbox, type StoredModalSandbox } from "./sandbox/modal-san
 import { createSdkModalClient } from "./sandbox/modal-client.ts";
 import { tenantModalClient, tenantSandboxChoice, tenantSuperserveSandbox } from "./sandbox/tenant-sandbox-shape.ts";
 import { createPorterSandbox } from "./sandbox/porter-sandbox.ts";
-import { createSandboxRouter, type SandboxBackends } from "./sandbox/sandbox-routing.ts";
+import {
+  createSandboxRouter,
+  type BuiltinSandboxBackendName,
+  type SandboxBackendName,
+  type SandboxBackends,
+} from "./sandbox/sandbox-routing.ts";
+import type { BuiltinDeployProviderName } from "./deploy/deploy-settings.ts";
+import {
+  deployProviderExtension,
+  extensions,
+  sandboxBackendExtension,
+  type ExtensionWiring,
+} from "./extensions/registry.ts";
 import {
   upgradeLegacySandboxes,
   legacySandboxBackendForScope,
@@ -1213,7 +1225,19 @@ export function buildApp(
       onError: sandboxOnError,
     });
   };
-  const buildBackend: Record<Config["sandboxBackend"], () => Sandbox> = {
+  const extensionWiring: ExtensionWiring = {
+    config,
+    env: config.extensionEnv ?? {},
+    artifactMap: <T>(table: string) => artifactMap<T>(table),
+    processMap,
+    advisoryLock,
+    leaderLease,
+    blobTransfer,
+    deploymentLayer,
+    controlPlane: controlPlaneOpts(config),
+    onSandboxError: sandboxOnError,
+  };
+  const buildBackend: Record<BuiltinSandboxBackendName, () => Sandbox> = {
     local: buildLocal,
     sprites: buildSprites,
     smolmachines: buildSmolmachines,
@@ -1227,11 +1251,17 @@ export function buildApp(
     "do-managed-agents": buildManagedAgents,
   };
   const enabledBackends = new Set(enabledSandboxBackends(config));
-  const sandboxBackends: SandboxBackends = {
-    [config.sandboxBackend]: buildBackend[config.sandboxBackend](),
+  const buildAnyBackend = (name: SandboxBackendName): Sandbox => {
+    const extension = sandboxBackendExtension(name);
+    if (extension) return extension.build(extensionWiring);
+    if (!Object.hasOwn(buildBackend, name)) throw new Error(`unknown sandbox backend ${name}`);
+    return buildBackend[name as BuiltinSandboxBackendName]();
   };
-  for (const name of Object.keys(buildBackend) as Array<Config["sandboxBackend"]>) {
-    if (name !== config.sandboxBackend && enabledBackends.has(name)) sandboxBackends[name] = buildBackend[name]();
+  const sandboxBackends: SandboxBackends = {
+    [config.sandboxBackend]: buildAnyBackend(config.sandboxBackend),
+  };
+  for (const name of enabledBackends) {
+    if (name !== config.sandboxBackend) sandboxBackends[name] = buildAnyBackend(name);
   }
   Object.assign(
     sandboxBackends,
@@ -1864,7 +1894,7 @@ export function buildApp(
           port: 18096,
         })
       : undefined;
-  const buildDeployProvider: Record<Config["deployProvider"], () => DeployProvider> = {
+  const buildDeployProvider: Record<BuiltinDeployProviderName, () => DeployProvider> = {
     aws: buildAwsDeploy,
     render: buildRenderDeploy,
     docker: () => createDockerDeployProvider({ onError: sandboxOnError }),
@@ -1894,7 +1924,10 @@ export function buildApp(
       });
     },
   };
-  const deployProvider: DeployProvider = buildDeployProvider[config.deployProvider]();
+  const deployProviderExt = deployProviderExtension(config.deployProvider);
+  const deployProvider: DeployProvider = deployProviderExt
+    ? deployProviderExt.build(extensionWiring)
+    : buildDeployProvider[config.deployProvider as BuiltinDeployProviderName]();
   if (config.deployProvider === "aws" && !config.awsDeploy.dataBucket && !config.awsSandbox.s3Bucket) {
     console.warn(
       "[wiring] aws deploy: no data bucket resolved (AWS_DEPLOY_DATA_BUCKET unset, sandbox is not aws) — deployed apps have NO durable /data",
@@ -3218,6 +3251,15 @@ export function buildApp(
         { immediate: true },
       )
     : null;
+  for (const extension of extensions()) extension.start?.({ personas, mcpServers }, extensionWiring);
+  const extensionSweepers = extensions().flatMap((extension) =>
+    (extension.sweepers?.(extensionWiring) ?? []).map((sweeper) =>
+      createSweeper(() => sweeper.run(), sweeper.intervalMs, {
+        label: `${extension.name}:${sweeper.label}`,
+        ...(sweeper.immediate ? { immediate: true } : {}),
+      }),
+    ),
+  );
   let backgroundRunning = false;
   let backgroundStopping: Promise<void> | null = null;
   let backgroundClaimsStopping: Promise<void> = Promise.resolve();
@@ -3267,6 +3309,7 @@ export function buildApp(
       webTranscriptSweeper.start();
       heldPushSweeper?.start();
       genericChatDelivery?.start();
+      for (const sweeper of extensionSweepers) sweeper.start();
     };
     if (backgroundStopping)
       void backgroundClaimsStopping.then(startPeriodic).catch(swallowAs("wiring: periodic resume failed", undefined));
@@ -3311,6 +3354,7 @@ export function buildApp(
       heldPushSweeper?.stop(),
       genericChatDelivery?.stop(),
       preemptionSweeper.stop(),
+      ...extensionSweepers.map((sweeper) => sweeper.stop()),
       worker.stopClaims(),
     ];
     backgroundClaimsStopping = Promise.all(stopping).then(() => {});

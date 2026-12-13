@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { parseRenderSandboxImage, RENDER_SANDBOX_TTL_SEC } from "./render-limits.ts";
 import type { LegacySandboxScopeDefaults } from "./sandbox-resource-upgrade.ts";
-import type { SandboxBackendName } from "./sandbox-routing.ts";
+import type { BuiltinSandboxBackendName, SandboxBackendName } from "./sandbox-routing.ts";
+import { sandboxBackendExtension, sandboxBackendExtensions } from "../extensions/registry.ts";
 import { parseScopeId } from "../types.ts";
 import { numEnvStrict, optNum } from "../util/env.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
 
 export interface SandboxSettings {
   sandboxBackend: SandboxBackendName;
+  extensionBackendsConfigured?: string[];
   legacySandboxScopeDefaults?: LegacySandboxScopeDefaults;
   awsSandbox: AwsSandboxEnv;
   localSandbox: LocalSandboxEnv;
@@ -446,7 +448,7 @@ export function superserveGenerationKey(
 
 export type SandboxImages = Record<string, Partial<Record<SandboxBackendName, string>>>;
 
-const IMAGE_BACKENDS: Record<Exclude<SandboxBackendName, "sprites">, true> = {
+const IMAGE_BACKENDS: Record<Exclude<BuiltinSandboxBackendName, "sprites">, true> = {
   aws: true,
   local: true,
   smolmachines: true,
@@ -482,7 +484,7 @@ function sandboxImagesEnv(raw: string | undefined): SandboxImages {
 }
 
 export function enabledSandboxBackends(config: SandboxSettings): SandboxBackendName[] {
-  const credentialed: Record<SandboxBackendName, boolean> = {
+  const credentialed: Record<BuiltinSandboxBackendName, boolean> = {
     local: Boolean(config.localSandbox?.image),
     sprites: Boolean(config.spritesSandbox?.token),
     smolmachines: Boolean(config.smolmachinesSandbox?.token),
@@ -498,6 +500,9 @@ export function enabledSandboxBackends(config: SandboxSettings): SandboxBackendN
   const enabled = new Set<SandboxBackendName>([config.sandboxBackend]);
   for (const [name, on] of Object.entries(credentialed)) {
     if (on) enabled.add(name as SandboxBackendName);
+  }
+  for (const ext of sandboxBackendExtensions()) {
+    if (config.extensionBackendsConfigured?.includes(ext.name)) enabled.add(ext.name as SandboxBackendName);
   }
   return [...enabled];
 }
@@ -519,6 +524,7 @@ function sandboxBackendEnvStrict(value: string | undefined, name = "SANDBOX_BACK
     backend === "render"
   )
     return backend;
+  if (sandboxBackendExtension(backend)) return backend as SandboxBackendName;
   throw new Error(
     `${name}=${JSON.stringify(value)} is not recognized — use aws, local, sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, or render, or unset it.`,
   );
@@ -575,6 +581,7 @@ export function sandboxSettings(env: NodeJS.ProcessEnv): SandboxSettings {
     );
   }
   const sandboxBackend = sandboxBackendEnvStrict(env.SANDBOX_BACKEND);
+  for (const ext of sandboxBackendExtensions()) ext.validate?.(env, sandboxBackend === ext.name);
   if (sandboxBackend === "render" && !env.RENDER_WORKSPACE_ID?.trim())
     throw new Error("Render providers require RENDER_WORKSPACE_ID");
   if (sandboxBackend === "render" && !env.RENDER_SANDBOX_IMAGE?.trim())
@@ -607,6 +614,9 @@ export function sandboxSettings(env: NodeJS.ProcessEnv): SandboxSettings {
   }
   return {
     sandboxBackend,
+    extensionBackendsConfigured: sandboxBackendExtensions()
+      .filter((ext) => ext.configured(env))
+      .map((ext) => ext.name),
     legacySandboxScopeDefaults,
     awsSandbox: awsSandboxEnv(env),
     localSandbox: localSandboxEnv(env),

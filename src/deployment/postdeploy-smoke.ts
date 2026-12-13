@@ -5,6 +5,7 @@ import { PORTAL_IDENTITY_HEADER } from "../auth/portal-identity.ts";
 import { mintSignedPayload } from "../auth/signed-token.ts";
 import { signedRequestHeaders } from "../../plugins/chassis/src/source-auth-sign.ts";
 import { loadConfig, type Config } from "../config.ts";
+import { loadExtensions } from "../extensions/load.ts";
 import { errMessage } from "../util/errors.ts";
 import { sleep } from "../util/async.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
@@ -338,6 +339,7 @@ export async function runSessionSmoke(config: PostdeployConfig, baseUrl: string)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await loadExtensions();
   const config = loadConfig();
   if (process.argv[2] === "session") {
     await runSessionSmoke(config, process.argv[3] ?? `http://127.0.0.1:${config.port}`);

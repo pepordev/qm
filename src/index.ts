@@ -1,10 +1,12 @@
 import "./instrument.ts";
 import { loadConfig } from "./config.ts";
+import { loadExtensions } from "./extensions/load.ts";
 import { startQm } from "./start.ts";
 import { stopWithBackstop } from "./wiring.ts";
 import { logEventLoopLag } from "./util/event-loop-lag.ts";
 import { shutdownOnUncaught } from "./util/process-guard.ts";
 
+await loadExtensions();
 const config = loadConfig();
 const qm = await startQm(config, { env: process.env });
 logEventLoopLag();
