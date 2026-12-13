@@ -1,5 +1,5 @@
 import type { RuntimeChoice } from "../agent/agent.ts";
-import type { Destination, ScopeId, TurnResult, WornPersona } from "../types.ts";
+import type { Destination, ScopeId, SecretEnv, TurnResult, WornPersona } from "../types.ts";
 
 export interface TriggerBase {
   id: string;
@@ -59,7 +59,7 @@ export interface Cron extends TriggerBase {
   createdAt: number;
   sessionRef?: string;
   script?: CronScript;
-  env?: Record<string, string>;
+  env?: SecretEnv;
   sharedFrom?: string;
   forkedAt?: number;
 
@@ -86,6 +86,7 @@ export interface Webhook extends TriggerBase {
   action: string;
   verification: WebhookVerification;
   filters?: WebhookFilter[];
+  env?: SecretEnv;
   lastDeliveryId?: string;
   lastError?: string;
 }

@@ -14,6 +14,7 @@ import {
 } from "./core-bridge";
 import { api, fileContentUrl } from "./core-fetch";
 import { pinToggleButton } from "./app-pins";
+import { contextSecretsSection } from "./context-secrets";
 import { UI_BASE } from "./deep-link";
 import { errMessage, swallowAs } from "../../chassis/src/errors";
 import { actionSnippet, fieldSelect, formatBytes, menuSelect, relTime } from "./ui";
@@ -457,7 +458,8 @@ function detailTpl(c: CoreContext): TemplateResult {
           }
         </div>
         <aside class="context-settings" aria-label="Context settings">
-          ${contextModelSection(c.scopeId)} ${channelHeaderSection(c.scopeId)} ${ambientPolicySection(c.scopeId)}
+          ${contextSecretsSection(c.scopeId, drawContexts)} ${contextModelSection(c.scopeId)}
+          ${channelHeaderSection(c.scopeId)} ${ambientPolicySection(c.scopeId)}
         </aside>
       </div>
     </div>

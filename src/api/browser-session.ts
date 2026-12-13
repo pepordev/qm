@@ -157,6 +157,8 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["POST /api/composio/authorize", "/v1/composio/authorize"],
   ["GET /api/contexts/:scope/ambient-policy", "/v1/contexts/:scope/ambient-policy"],
   ["PUT /api/contexts/:scope/ambient-policy", "/v1/contexts/:scope/ambient-policy"],
+  ["GET /api/contexts/:scope/secret-env", "/v1/contexts/:scope/secret-env"],
+  ["PUT /api/contexts/:scope/secret-env", "/v1/contexts/:scope/secret-env"],
   ["GET /api/directory/resolve", "/v1/directory/resolve"],
   ["GET /api/directory/suggested", "/v1/directory/suggested"],
   ["GET /api/scope-labels", "/v1/scope-labels"],

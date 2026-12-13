@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scopeId } from "../src/types.ts";
+import { scopeId, type SecretEnv } from "../src/types.ts";
 import {
   buildApp,
   freshApp,
@@ -17,6 +17,7 @@ import {
 } from "./support/orchestrator-app.ts";
 import { TEST_CAPABILITY_SECRET, testConfig } from "./support/test-config.ts";
 import { failedTurnError } from "./support/failed-turn.ts";
+import { runNowSettled } from "./support/settle.ts";
 import type { SandboxHandle, ProvisionOptions } from "../src/sandbox/sandbox.ts";
 import { verifyCapabilityToken, EGRESS_PROXY_AUD } from "../src/auth/capability-token.ts";
 import { egressClaimAllowingControlPlane } from "../src/core/orchestrator.ts";
@@ -604,7 +605,7 @@ test("a job mapping secrets gets only those, under its own names, and fails once
     return realRun(handle, command, opts);
   };
   const job = (threadRef: string, credentials: string[]) =>
-    dm(`!execute ${JSON.stringify({ command: "echo keys", credentials })}`, {
+    dm(`!execute ${JSON.stringify({ command: `echo ${threadRef}`, credentials })}`, {
       conversation: { kind: "dm", threadRef },
       origin: { kind: "automation", fire: true },
       credentialEnv: { STEEL_API_KEY: "steel-team-a" },
@@ -624,7 +625,66 @@ test("a job mapping secrets gets only those, under its own names, and fails once
     scopeId("personal", "U1"),
     "admin@default-org",
   );
-  assert.match(await failedTurnError(built, job("dm:U1:job3", ["steel-team-a"])), /no longer shared with this job/);
+  assert.match(
+    await failedTurnError(built, job("dm:U1:job3", ["steel-team-a"])),
+    /isn't shared with this conversation/,
+  );
+});
+
+test("a bot's secrets reach its jobs alone unless dropped, and stop once unshared", async () => {
+  const built = buildApp(signedConfig());
+  const { app, sandbox, serviceCreds, acl } = built;
+  const org = scopeId("org", "default-org");
+  await serviceCreds.setServiceCredential(org, {
+    slug: "keeper",
+    name: "Keeper",
+    delivery: "secret",
+    secret: "k",
+    host: "",
+  });
+  await serviceCreds.setServiceCredential(org, {
+    slug: "browse-steel",
+    name: "Steel",
+    delivery: "env",
+    envKey: "STEEL_ORG_KEY",
+    secret: "org-key",
+    host: "",
+  });
+  await app.upsertDirectory([{ principalId: "U1", displayName: "One", type: "internal" }]);
+  const created = await app.personas!.create("U1", { name: "Ops" });
+  assert.equal(created.status, "ok");
+  const botScope = scopeId("persona", (created as { value: { id: string } }).value.id);
+  await built.config.setSecretEnv(botScope, { KEEPER: "keeper" });
+  await grantCred(acl, org, "keeper", botScope);
+  await grantCred(acl, org, "browse-steel");
+  const executions: SandboxHandle[] = [];
+  const realRun = sandbox.run.bind(sandbox);
+  sandbox.run = (handle, command, opts) => {
+    executions.push(handle);
+    return realRun(handle, command, opts);
+  };
+  const job = async (credentials: string[], env?: SecretEnv) => {
+    const cron = await built.crons.create({
+      ownerScopeId: botScope,
+      owner: "U1",
+      createdBy: "U1",
+      action: "report the keys",
+      script: { command: "echo keys", credentials },
+      schedule: { everyMs: 60_000 },
+      ...(env ? { env } : {}),
+    });
+    const ran = executions.length;
+    await runNowSettled(built.scheduler, cron.id);
+    const fire = (await built.crons.listFires(cron.id)).runs.at(-1);
+    return { env: executions.slice(ran).at(-1)?.env, outcome: `${fire?.status}: ${fire?.note ?? ""}` };
+  };
+
+  assert.equal((await job(["keeper"])).env?.KEEPER, "k");
+  assert.equal((await job(["browse-steel"])).env, undefined);
+  assert.equal((await job(["browse-steel"], { KEEPER: null })).env?.STEEL_ORG_KEY, "org-key");
+
+  await acl.revoke(tenant, org, encodeRef(serviceCredRef("keeper")), botScope, "admin@default-org");
+  assert.match((await job(["keeper"])).outcome, /isn't shared with this conversation/);
 });
 
 test("admin-configured browse step limit rides provision env (BROWSE_LAB_MAX_STEPS)", async () => {
