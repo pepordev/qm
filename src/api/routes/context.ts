@@ -181,10 +181,23 @@ async function createSurfaceContextRequest(ctx: ApiCtx): Promise<void> {
   const before = typeof b.before === "string" && b.before.trim() ? b.before.trim() : undefined;
   const match = typeof b.match === "string" && b.match.trim() ? b.match.trim().slice(0, 200) : undefined;
 
+  let threadTs: string | undefined;
+  if (b.threadTs !== undefined && b.threadTs !== null && b.threadTs !== "") {
+    if (typeof b.threadTs !== "string" || !/^\d+\.\d+$/.test(b.threadTs.trim()))
+      return sendJson(res, 400, {
+        error: "invalid_thread_ts",
+        message: "threadTs must be a Slack message ts like 1712345678.123456 (the thread's parent message)",
+      });
+    threadTs = b.threadTs.trim();
+  }
+
   const resolved = await resolveSurfaceTarget(ctx, b);
   if (!resolved) return;
+  if (threadTs && resolved.source !== "slack")
+    return sendJson(res, 400, { error: "thread_unsupported", message: "threadTs only applies to Slack conversations" });
   const query: SurfaceContextQuery = {
     ...resolved.target,
+    ...(threadTs ? { threadTs } : {}),
     viewer: capability.actorId,
     count,
     ...(await rateLimitRecipient(ctx)),
