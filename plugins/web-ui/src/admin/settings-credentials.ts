@@ -9,6 +9,7 @@ import { html } from "lit";
 import { loadScopeLabels, scopePerson } from "../scope-labels.ts";
 import { classMap } from "lit/directives/class-map.js";
 import { repeat } from "lit/directives/repeat.js";
+
 type Data = Record<string, any>;
 export class CredentialState extends SettingState {
   rows: Data[] = [];
@@ -181,7 +182,7 @@ export class CredentialState extends SettingState {
       return (
         "Remove unsupported legacy grant “" +
         unsupported +
-        "” before saving. Shared credentials support people, teams, channels, or the organization."
+        "” before saving. Shared credentials support people, teams, channels, bots, or the organization."
       );
     return "";
   }
@@ -192,7 +193,7 @@ export class CredentialState extends SettingState {
     const b = this.collect();
     const disabled = env ? "Disabled: never injected" : "Disabled: broker requests refused";
     let envHost = d.envkey.trim() ? "Sandbox env $" + d.envkey.trim() : "Env var not set";
-    if (secret) envHost = "The env var each scheduled task maps it to";
+    if (secret) envHost = "The env var each channel, bot, scheduled task or webhook maps it to";
     const brokerHost = d.host.trim() ? d.host.trim() + " and its subdomains" : "Not set";
     const brokerPaths = b.allowedPathPrefixes.length ? b.allowedPathPrefixes.join(", ") : "Any path on this host";
     const storedSecret = this.original?.hasSecret ? "Stored secret retained" : "Required before first save";
@@ -202,7 +203,7 @@ export class CredentialState extends SettingState {
       host: env ? envHost : brokerHost,
       auth: env
         ? (secret
-            ? "Injected only into scheduled tasks that map it"
+            ? "Injected only into the channels, bots, scheduled tasks and webhooks that map it"
             : "Injected into the all-internal conversations it's shared with") + "; rooms with externals get nothing"
         : (d.header.trim() || "Authorization") + " header · prefix “" + (d.scheme || "Bearer") + "”",
       methods: env
@@ -457,7 +458,10 @@ function credentialFlags(c: Data) {
 function credentialRow(c: Data) {
   const deployment = c.source === "deployment";
   const usage = credentialUsage(c);
-  const metaByDelivery: Record<string, string> = { env: "$" + (c.envKey || "?"), secret: "Mapped per scheduled task" };
+  const metaByDelivery: Record<string, string> = {
+    env: "$" + (c.envKey || "?"),
+    secret: "Mapped per channel, bot or job",
+  };
   const meta =
     metaByDelivery[deliveryOf(c)] ??
     [
@@ -499,7 +503,7 @@ const credentialGroups: [string, string, (c: Data) => boolean][] = [
   ],
   [
     "Secrets",
-    "Injected only into the scheduled tasks that map them to an env var.",
+    "Injected only into the channels, bots, scheduled tasks and webhooks that map them to an env var.",
     (c) => c.source !== "deployment" && c.delivery === "secret",
   ],
   ["From the deployment", "Configured outside this page. Read-only here.", (c) => c.source === "deployment"],
@@ -602,7 +606,7 @@ export function credentialsCard() {
   const deliveryHelp: Record<string, string> = {
     env: "Injected into the all-internal conversations it's shared with. Rooms with external guests get nothing.",
     secret:
-      "Only scheduled tasks that map it to an env var get it, and those tasks get no other organization credential.",
+      "Only channels, bots, scheduled tasks and webhooks that map it to an env var get it. Their scheduled tasks and webhooks then get no other organization credential.",
   };
   return html`<div class=${classMap({ "settings-stack": true, dirty: s.dirty })} id="card-service-credentials">
     <div id="sc-list" role="status" aria-live="polite" class=${credentialState.rows.length ? "" : "hint"}>
@@ -635,7 +639,7 @@ export function credentialsCard() {
             >
               <option value="broker">Proxied by ${brandName()}</option>
               <option value="env">Sandbox environment variable</option>
-              <option value="secret">Secret for scheduled tasks</option>
+              <option value="secret">Secret for channels, bots and jobs</option>
             </select>
             <span class="form-help"
               >${

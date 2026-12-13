@@ -19,6 +19,7 @@ export interface WebhookView {
   action: string;
   verification: { scheme: string; secret?: string };
   filters?: Array<{ path: string; in: string[] }>;
+  env?: Record<string, string | null>;
   destination?: { type: string; target: string } | null;
   enabled: boolean;
   createdAt: number;
@@ -382,6 +383,19 @@ function openWebhook(w: WebhookView, opts: { push?: boolean; editing?: WebhookEd
           <div class="hint">Configure your sender (GitHub / Stripe / Slack / …) to POST events here.</div>
         </div>
         ${webhookEditableField(w, "filters", opts.editing === "filters")}
+        ${
+          w.env
+            ? html`<div class="field">
+                <label>Secrets</label>
+                <div class="value pre">
+                  ${Object.entries(w.env)
+                    .map(([key, slug]) => `${key} ← ${slug ?? "dropped from the project"}`)
+                    .join("\n")}
+                </div>
+                <div class="hint">On top of its project's secrets. Its runs get no other organization credential.</div>
+              </div>`
+            : ""
+        }
         ${
           w.destination
             ? html`<div class="field">
