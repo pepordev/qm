@@ -132,6 +132,7 @@ export interface CapabilityClaims {
   scopeVersion?: string;
   timezone?: string;
   destination?: Destination;
+  jobDestination?: Destination;
   destinations?: CandidateDestination[];
   defaultDestinationKey?: string;
   credentials?: string[];

@@ -22,6 +22,7 @@ import type { ProvisionOptions } from "../src/sandbox/sandbox.ts";
 import { verifyCapabilityToken } from "../src/auth/capability-token.ts";
 import { hashId } from "../src/util/crypto.ts";
 import { runTrigger } from "../src/triggers/run-trigger.ts";
+import { jobRunHomeChannel } from "../src/api/routes/context.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { testMap } from "./support/test-database.ts";
 import { createMockAgent } from "./support/mock-agent.ts";
@@ -485,6 +486,31 @@ for (const hours of [undefined, "72", "0", "none"]) {
     }
   });
 }
+
+test("a bot-owned cron or webhook fire's token names the channel it posts to, without becoming its reply destination", async () => {
+  const { app, sandbox, deliveries, identity } = buildApp(signedConfig());
+  const captured = captureProvision(sandbox);
+  const idempotency = createIdempotencyStore(testMap());
+  const destination: Destination = { type: "slack", target: "C0HOME1" };
+  for (const surface of ["cron", "webhook"]) {
+    captured.opts = undefined;
+    const out = await runTrigger(
+      { deliveries, idempotency, identity, run: (req) => app.turn(req) },
+      {
+        owner: "system:persona:p-teammate",
+        ownerScopeId: scopeId("persona", "p-teammate"),
+        input: "!run echo fire",
+        fireKey: `${surface}:bot-home:1`,
+        surface,
+        destination,
+      },
+    );
+    assert.equal(out.ran, true, out.note);
+    const claims = (await verifyCapabilityToken(captured.opts!.env!.AGENT_API_TOKEN!, TEST_CAPABILITY_SECRET))!;
+    assert.deepEqual([claims.origin, claims.destination, claims.jobDestination], [surface, undefined, destination]);
+    assert.equal(jobRunHomeChannel(claims), "C0HOME1", surface);
+  }
+});
 
 test("an admin owner's cron fire carries the owner's authority, including org-notebook write", async () => {
   const config = signedConfig();

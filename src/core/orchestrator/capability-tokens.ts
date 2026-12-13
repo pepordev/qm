@@ -176,6 +176,10 @@ async function mintControlPlaneTokens(
   };
   if (!strictReadOnly && deps.signingSecret && deps.apiBaseUrl) {
     const destination = defaultDestination;
+    const jobDestination =
+      (origin === "cron" || origin === "webhook") && input.origin.kind === "automation"
+        ? input.origin.destination
+        : undefined;
     connectorEnv.AGENT_API_URL = deps.apiBaseUrl;
     if (deps.admin && personAuthorityTurn) {
       try {
@@ -199,6 +203,7 @@ async function mintControlPlaneTokens(
       exp: sandboxTokenExpiry,
       ...(turnTimezone ? { timezone: turnTimezone } : {}),
       ...(destination ? { destination } : {}),
+      ...(jobDestination ? { jobDestination } : {}),
       ...(delivery.candidates.length > 0 ? { destinations: delivery.candidates } : {}),
       ...(delivery.defaultKey ? { defaultDestinationKey: delivery.defaultKey } : {}),
       ...(!external && conversation.kind !== "dm"
