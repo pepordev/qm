@@ -24,9 +24,9 @@ export function appShellHtml(opts: { slug: string; name?: string; portalUrl: str
     --secondary: oklch(0.97 0 0);
     --muted-foreground: oklch(0.556 0 0);
     --border: oklch(0.922 0 0);
-    --brand-accent: #4f46e5;
+    --brand-accent: #58099d;
     --radius-sm: 8px;
-    --app-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --app-font: "Open Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     color-scheme: light;
   }
   html, body { height: 100%; margin: 0; }

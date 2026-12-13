@@ -32,11 +32,11 @@ const STYLE = `${HARBOUR_STYLE}
   .card h1 + .actions{ margin-top:16px; }
   .card label{ font-size:11px; font-weight:600; color:var(--muted); }
   .card input[type=email],.card input[type=password]{ width:100%; padding:11px 14px; font:inherit; font-size:12px;
-    color:var(--ink); background:#fdfdfb; border:1px solid var(--line); border-radius:7px; }
-  .card input[type=email]:focus-visible,.card input[type=password]:focus-visible{ outline:2px solid #8394a0; outline-offset:3px; }
-  .card .btn{ border:none; background:var(--ink); color:#fff; }
+    color:var(--ink); background:#fdfdfb; border:1px solid var(--line); border-radius:8px; }
+  .card input[type=email]:focus-visible,.card input[type=password]:focus-visible{ outline:2px solid var(--focus); outline-offset:3px; }
+  .card .btn{ border:none; background:var(--brand); color:#fff; }
   .card .btn::after{ content:"→"; font-size:19px; line-height:16px; }
-  .card .btn:hover{ background:#29445b; }
+  .card .btn:hover{ background:var(--brand-hover); }
   .card .btn.alternative{ border:1px solid var(--line); background:#fdfdfb; color:var(--ink); }
   .card .btn.alternative::after{ color:var(--muted); }
   .card .btn.alternative:hover{ background:#fff; }
@@ -45,7 +45,7 @@ const STYLE = `${HARBOUR_STYLE}
   .divider::before,.divider::after{ content:""; flex:1; height:1px; background:var(--line); }
   .note{ color:var(--muted); font-size:11px; line-height:1.5; margin:4px 0 0; }
   .who{ display:block; margin:0 0 16px; font-size:12px; color:var(--ink); background:#fdfdfb;
-    border:1px solid var(--line); border-radius:7px; padding:10px 12px; word-break:break-word; }
+    border:1px solid var(--line); border-radius:8px; padding:10px 12px; word-break:break-word; }
 </style>`;
 
 const SENT_ICON = `<svg viewBox="0 0 24 24"><path d="M21 4 3 11l7 3 3 7z"/><path d="M21 4 10 14"/></svg>`;
