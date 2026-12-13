@@ -101,6 +101,33 @@ test("create scopes the webhook to the user; list, disable, and re-enable are ow
   assert.equal(afterEnable.webhooks[0]?.enabled, true);
 });
 
+test("delete is owner-gated and removes the webhook and its history", async () => {
+  const created = (await (
+    await fetch(
+      `${coreBase}/api/webhooks`,
+      asUser("carol", {
+        method: "POST",
+        body: JSON.stringify({ action: "triage alerts", verification: { scheme: "github" } }),
+      }),
+    )
+  ).json()) as { webhook: { id: string } };
+  const id = created.webhook.id;
+  await built.webhooks.recordEvent(id, { deliveryId: "d1", receivedAt: Date.now(), payload: "{}" });
+
+  const daveDelete = await fetch(`${coreBase}/api/webhooks/${id}`, asUser("dave", { method: "DELETE" }));
+  assert.equal(daveDelete.status, 404);
+  assert.ok(await built.app.getWebhook(id));
+
+  const carolDelete = await fetch(`${coreBase}/api/webhooks/${id}`, asUser("carol", { method: "DELETE" }));
+  assert.equal(carolDelete.status, 200);
+  assert.equal(await built.app.getWebhook(id), null);
+  assert.deepEqual(await built.webhooks.listEvents(id), []);
+  const list = (await (await fetch(`${coreBase}/api/webhooks`, asUser("carol"))).json()) as { webhooks: unknown[] };
+  assert.equal(list.webhooks.length, 0);
+  const again = await fetch(`${coreBase}/api/webhooks/${id}`, asUser("carol", { method: "DELETE" }));
+  assert.equal(again.status, 404);
+});
+
 test("removed shared-chat members cannot list or disable their former shared-chat webhook", async () => {
   await built.app.upsertDirectory([
     { principalId: "chat-owner", displayName: "Chat Owner", type: "internal" },
