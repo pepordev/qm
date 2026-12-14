@@ -643,7 +643,10 @@ export function createMessagingMethods(
             ...(input.participants !== undefined ? { participants: input.participants } : {}),
           },
           input.senderId,
-          { mayOpenGroup: !input.react && !input.delete && !input.edit },
+          {
+            mayOpenGroup: !input.react && !input.delete && !input.edit,
+            ...(input.jobHome ? { homeChannel: input.jobHome.channelId } : {}),
+          },
         );
         if (!r.ok) return r;
         baseDestination = r.destination;
@@ -685,8 +688,10 @@ export function createMessagingMethods(
         input.sessionId && !input.react && !input.delete && !input.edit
           ? jobPostProvenance(await deps.sessions.get(input.sessionId).catch(() => null))
           : undefined;
-      const { persona } = input.currentDestination ?? {};
-      if (persona) baseDestination = wornOn(baseDestination, persona, slackAppOf(input.currentDestination!));
+      const postedAs =
+        input.currentDestination ??
+        (extra.channel && extra.channel.channelId === input.jobHome?.channelId ? input.jobHome.destination : undefined);
+      if (postedAs?.persona) baseDestination = wornOn(baseDestination, postedAs.persona, slackAppOf(postedAs));
       const delivery = await reachEnqueue({
         deliveries: deps.deliveries,
         destination: await throughItsPoster(

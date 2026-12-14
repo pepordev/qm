@@ -495,13 +495,15 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     );
     return resolved;
   };
+  const isOwnFire = (id: string, capability: CapabilityClaims) =>
+    capability.threadRef?.startsWith(`cron:${id}:fire:`) === true;
   async function authorizedCron(
     id: string,
     capability: CapabilityClaims,
     allowOwnFire = false,
     mayChange: typeof retiresCron = administersCron,
   ): Promise<ControlOk<{ cron: Cron; ownFire: boolean }> | ControlErr<"not_found" | "forbidden">> {
-    const ownFire = allowOwnFire && capability.threadRef?.startsWith(`cron:${id}:fire:`) === true;
+    const ownFire = allowOwnFire && isOwnFire(id, capability);
     const allowed = ownFire
       ? await app.authorizesCapabilityScope(scopeAuthorizationClaims(capability))
       : await inInternalRoom(capability);
@@ -697,6 +699,10 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     },
 
     async getCron(id, capability) {
+      if (isOwnFire(id, capability)) {
+        const own = await authorizedCron(id, capability, true);
+        if (own.ok) return { ok: true, cron: await app.cronSharing(own.cron) };
+      }
       if (!(await inInternalRoom(capability))) return { ok: false, code: "not_found", message: `no cron ${id}` };
       const cron = await app.getCron(id);
       if (!cron) return { ok: false, code: "not_found", message: `no cron ${id}` };
@@ -707,7 +713,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     },
 
     async getCronRuns(id, req, capability) {
-      const auth = await authorizedCron(id, capability);
+      const auth = await authorizedCron(id, capability, true);
       if (!auth.ok) return auth;
       const { cron } = auth;
       if (req.limit !== undefined && (!Number.isSafeInteger(req.limit) || req.limit < 1)) {

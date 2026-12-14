@@ -799,7 +799,7 @@ test("noteCron stores a flattened shift-change note, overwriting the previous on
   assert.equal(missing.ok ? "" : missing.code, "not_found");
 });
 
-test("a bot-owned cron's own fire, running as the bot, may note its cron; another bot's fire may not", async () => {
+test("a bot-owned cron's own fire, running as the bot, may note, read and list the runs of its cron; another bot's fire may not", async () => {
   const { built, control } = setup();
   const bot = "system:persona:p-batman";
   const botScope = scopeId("persona", "p-batman");
@@ -819,12 +819,17 @@ test("a bot-owned cron's own fire, running as the bot, may note its cron; anothe
     claims(bot, botScope, { threadRef, botActor: true }),
   );
   assert.ok(noted.ok, JSON.stringify(noted));
-  const other = await control.noteCron(
-    cron.id,
-    "hijack",
-    claims("system:persona:p-other", botScope, { threadRef, botActor: true }),
-  );
-  assert.equal(other.ok, false);
+  const own = claims(bot, botScope, { threadRef, botActor: true });
+  const [got, runs] = await Promise.all([control.getCron(cron.id, own), control.getCronRuns(cron.id, {}, own)]);
+  assert.deepEqual([got.ok && got.cron.id, runs.ok && runs.runs.length], [cron.id, 1]);
+  const other = claims("system:persona:p-other", botScope, { threadRef, botActor: true });
+  for (const refused of [
+    await control.noteCron(cron.id, "hijack", other),
+    await control.getCron(cron.id, other),
+    await control.getCronRuns(cron.id, {}, other),
+    await control.getCron(cron.id, claims(bot, botScope, { threadRef: "cron:elsewhere:fire:x", botActor: true })),
+  ])
+    assert.equal(refused.ok, false);
 });
 
 test("a note from the cron's own fire is anonymous and stamped with that fire's start time; other writers are attributed and notified", async () => {

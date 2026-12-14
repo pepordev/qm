@@ -204,6 +204,7 @@ interface ReachNowInput {
   delete?: { messageTs: string };
   edit?: { messageTs: string };
   currentDestination?: Destination;
+  jobHome?: { channelId: string; destination: Destination };
   turn?: { surface?: string; liveReplies?: boolean };
 }
 export type ReachNowResult =

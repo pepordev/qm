@@ -134,6 +134,7 @@ export type ReachResolution =
 
 export interface ReachOpts {
   mayOpenGroup?: boolean;
+  homeChannel?: string;
 }
 
 export async function resolveReachTarget(
@@ -200,6 +201,7 @@ export async function resolveReachTarget(
     }
     const cid = r.channel.channelId;
     if (
+      cid !== opts.homeChannel &&
       !(await isVisible(dir, authorityId, { kind: "channel", channelId: cid, isPrivate: r.channel.isPrivate === true }))
     ) {
       return membershipDenial(dir, authorityId, "channel");

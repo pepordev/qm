@@ -22,8 +22,9 @@ import type { ProvisionOptions } from "../src/sandbox/sandbox.ts";
 import { verifyCapabilityToken } from "../src/auth/capability-token.ts";
 import { hashId } from "../src/util/crypto.ts";
 import { runTrigger } from "../src/triggers/run-trigger.ts";
+import { jobRunHomeChannel } from "../src/api/routes/context.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
-import { testMap } from "./support/test-database.ts";
+import { testDatabaseUrl, testMap } from "./support/test-database.ts";
 import { createMockAgent } from "./support/mock-agent.ts";
 import type { Agent } from "../src/agent/agent.ts";
 import { brokerCredentialCall } from "../src/api/credential-broker.ts";
@@ -32,6 +33,10 @@ import { installPrincipalLinks } from "../src/directory/person.ts";
 import { parseMemoryProviderConfig } from "../src/memory/provider-config.ts";
 import { startMcpTestServer } from "./support/mcp-test-server.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import type { AddressInfo } from "node:net";
+import { createServer } from "../src/api/server.ts";
+import { testCore } from "./support/build-app.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 
 test("a guest actor is refused (internal-only, input side)", async () => {
   const { app } = freshApp();
@@ -485,6 +490,116 @@ for (const hours of [undefined, "72", "0", "none"]) {
     }
   });
 }
+
+test("a bot-owned cron or webhook fire's token names the channel it posts to, without becoming its reply destination", async () => {
+  const { app, sandbox, deliveries, identity } = buildApp(signedConfig());
+  const captured = captureProvision(sandbox);
+  const idempotency = createIdempotencyStore(testMap());
+  const destination: Destination = { type: "slack", target: "C0HOME1" };
+  for (const surface of ["cron", "webhook"]) {
+    captured.opts = undefined;
+    const out = await runTrigger(
+      { deliveries, idempotency, identity, run: (req) => app.turn(req) },
+      {
+        owner: "system:persona:p-teammate",
+        ownerScopeId: scopeId("persona", "p-teammate"),
+        input: "!run echo fire",
+        fireKey: `${surface}:bot-home:1`,
+        surface,
+        destination,
+      },
+    );
+    assert.equal(out.ran, true, out.note);
+    const claims = (await verifyCapabilityToken(captured.opts!.env!.AGENT_API_TOKEN!, TEST_CAPABILITY_SECRET))!;
+    assert.deepEqual([claims.origin, claims.destination, claims.jobDestination], [surface, undefined, destination]);
+    assert.equal(jobRunHomeChannel(claims), "C0HOME1", surface);
+  }
+});
+
+test("a bot-owned cron or webhook fire posts as the bot to its own channel through /v1/reach, and nowhere else", async () => {
+  const mock = createMockAgent();
+  const asked: Array<{ surface: string; status: number; error?: string; target?: string; persona?: string }> = [];
+  let reach: (body: unknown) => Promise<Response> = async () => Response.error();
+  const built = buildApp(signedConfig(), {
+    agent: {
+      ...mock,
+      runTurn: async (input) => {
+        const result = await mock.runTurn(input);
+        for (const body of [
+          { channel: "C0HOME1", text: "run opened" },
+          { channel: "#adp-home", text: "phase 0", threadTs: "1723497600.123456" },
+          { channel: "eng", text: "elsewhere" },
+          { participants: ["Alice"], text: "a group DM" },
+        ]) {
+          const res = await reach(body);
+          const json = (await res.json()) as { error?: string; deliveryId?: string };
+          const sent = json.deliveryId ? await built.deliveries.get(json.deliveryId) : null;
+          asked.push({
+            surface: input.session.threadRef.split(":")[0]!,
+            status: res.status,
+            ...(json.error ? { error: json.error } : {}),
+            ...(sent ? { target: sent.destination.target, persona: sent.destination.persona?.id } : {}),
+          });
+        }
+        return result;
+      },
+    },
+  });
+  const captured = captureProvision(built.sandbox);
+  await built.app.upsertDirectory([{ principalId: "U-alice", displayName: "Alice", type: "internal" }]);
+  await built.app.upsertChannels(
+    [
+      { channelId: "C0HOME1", name: "adp-home", isPrivate: true },
+      { channelId: "C0ENG1", name: "eng", isPrivate: true },
+    ],
+    [],
+    Date.now(),
+  );
+  const server = createServer(built.app, {
+    ...testCore(built),
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+    capabilitySecret: TEST_CAPABILITY_SECRET,
+    signingSecret: "bot-reach-signing-secret".repeat(2),
+  });
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+  reach = (body) =>
+    fetch(`${base}/v1/reach`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-agent-capability": captured.opts!.env!.AGENT_API_TOKEN! },
+      body: JSON.stringify(body),
+    });
+  const idempotency = createIdempotencyStore(testMap());
+  const persona = { id: "p-teammate", name: "Teammate" };
+  try {
+    for (const surface of ["cron", "webhook"]) {
+      const out = await runTrigger(
+        { deliveries: built.deliveries, idempotency, identity: built.identity, run: (req) => built.app.turn(req) },
+        {
+          owner: "system:persona:p-teammate",
+          ownerScopeId: scopeId("persona", "p-teammate"),
+          input: "!run echo fire",
+          fireKey: `${surface}:bot-reach:1`,
+          surface,
+          destination: { type: "slack", target: "C0HOME1", persona },
+        },
+      );
+      assert.equal(out.ran, true, out.note);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  const denied = { status: 403, error: "identity_unverified" };
+  assert.deepEqual(
+    asked,
+    ["cron", "webhook"].flatMap((surface) => [
+      { surface, status: 200, target: "C0HOME1", persona: "p-teammate" },
+      { surface, status: 200, target: "C0HOME1:1723497600.123456", persona: "p-teammate" },
+      { surface, ...denied },
+      { surface, ...denied },
+    ]),
+  );
+});
 
 test("an admin owner's cron fire carries the owner's authority, including org-notebook write", async () => {
   const config = signedConfig();

@@ -16,6 +16,7 @@ import { resolveEnvironmentId } from "../../environments/environment-store.ts";
 import { errMessage, swallowAs } from "../../util/errors.ts";
 import { scopeId, type OutgoingAttachment } from "../../types.ts";
 import { isOwnScopeBotWork } from "../../resolution/context-filter.ts";
+import { jobRunHomeChannel } from "./context.ts";
 
 type ReachBody = {
   recipient?: unknown;
@@ -87,6 +88,10 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
   }
   const hasNamedTarget =
     typeof b.recipient === "string" || typeof b.channel === "string" || Array.isArray(b.participants);
+  const homeChannel = jobRunHomeChannel(capability);
+  const jobHome = homeChannel
+    ? { channelId: homeChannel, destination: (capability.jobDestination ?? capability.destination)! }
+    : undefined;
   if ([react, del, edit].filter(Boolean).length > 1) {
     return sendJson(res, 400, {
       error: "bad_request",
@@ -145,6 +150,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           : {}),
       },
       capability.actorId,
+      jobHome ? { homeChannel: jobHome.channelId } : {},
     );
     const openedAtSend = !pre.ok && pre.error === "group_not_found" && Array.isArray(b.participants);
     if (!pre.ok && !openedAtSend) {
@@ -264,6 +270,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
     ...(attachments?.length ? { attachments } : {}),
     ...(typeof b.unfurlLinks === "boolean" ? { unfurlLinks: b.unfurlLinks } : {}),
     ...(capability.destination ? { currentDestination: capability.destination } : {}),
+    ...(jobHome ? { jobHome } : {}),
     turn: {
       ...(capability.surface ? { surface: capability.surface } : {}),
       liveReplies: capability.liveReplies === true,
