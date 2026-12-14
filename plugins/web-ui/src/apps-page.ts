@@ -12,6 +12,7 @@ import { icon } from "./icons";
 import { listBackLink, listDivider, listPageTpl } from "./list-page";
 import { contextsState, ensureContexts, scopeChip } from "./contexts";
 import { appState } from "./shell";
+import { personasState } from "./shell-state";
 import { focusDialogCancel, restoreDialogFocus, trapDialogFocus } from "./dialog-focus";
 import { withAppDetailNotice, withAppListNotice, withoutAppDetailNotice, type AppNotices } from "./app-notices";
 import {
@@ -117,6 +118,10 @@ function ownerLabel(d: AppView): string {
   if (d.ownerScopeId === appState.me?.personalScope) return "Owned by you";
   if (d.ownerScopeId?.startsWith("personal:")) return `Owned by ${d.ownerName ?? scopePersonLabel(d.ownerScopeId)}`;
   if (d.ownerScopeId?.startsWith("org:")) return "Organization";
+  if (d.ownerScopeId?.startsWith("persona:")) {
+    const bot = personasState.list.find((p) => `persona:${p.id}` === d.ownerScopeId);
+    return bot ? `Owned by ${bot.name} (bot)` : "Owned by a bot";
+  }
   return "Shared context";
 }
 
