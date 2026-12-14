@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   deployProviderExtension,
   extensionDeliveryVisible,
+  extensionPersonaDetail,
   registerExtension,
   resetExtensionsForTest,
   sandboxBackendExtension,
@@ -15,6 +16,7 @@ import type { Sandbox } from "../src/sandbox/sandbox.ts";
 import type { DeployProvider } from "../src/deploy/deploy-provider.ts";
 import { scopeId, type Destination } from "../src/types.ts";
 import type { TriggerDeps } from "../src/triggers/run-trigger.ts";
+import type { ApiCtx } from "../src/api/routes/route.ts";
 
 afterEach(() => resetExtensionsForTest());
 
@@ -106,4 +108,13 @@ test("delivery hooks return the first definite verdict", async () => {
   registerExtension({ name: "deny", triggers: { deliveryVisible: async () => false } });
   registerExtension({ name: "allow", triggers: { deliveryVisible: async () => true } });
   assert.equal(await extensionDeliveryVisible(input), false);
+});
+
+test("persona detail hooks each add their own fields", async () => {
+  const input = { ctx: {} as ApiCtx, home: scopeId("persona", "p1"), viewer: { actorId: "U1" } };
+  assert.deepEqual(await extensionPersonaDetail(input), {});
+  registerExtension({ name: "hooks", personas: { detail: async ({ home }) => ({ hooks: [home] }) } });
+  registerExtension({ name: "none" });
+  registerExtension({ name: "apps", personas: { detail: async ({ viewer }) => ({ apps: [viewer.actorId] }) } });
+  assert.deepEqual(await extensionPersonaDetail(input), { hooks: ["persona:p1"], apps: ["U1"] });
 });

@@ -407,7 +407,7 @@ test("Fork hands off to QM in a new chat instead of copying on the page", async 
 
 const sections = (root: ParentNode) =>
   Object.fromEntries(
-    [...root.querySelectorAll(".persona-section")].map((section) => [
+    [...root.querySelectorAll(".persona-section:not([data-ext-section])")].map((section) => [
       section.querySelector("h3")?.textContent?.trim(),
       {
         actions: [...section.querySelectorAll(".persona-section-actions button")].map((b) => b.textContent?.trim()),

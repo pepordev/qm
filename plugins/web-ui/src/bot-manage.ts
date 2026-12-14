@@ -18,6 +18,7 @@ import { scopeGlyph } from "./contexts";
 import { disambiguateScopeLabels, scopeIdentity } from "./share-dialog";
 import { cronScheduleSummary } from "./cron-format";
 import { appState, can } from "./shell-state";
+import { botSections, type BotSectionKit } from "./ext-slots";
 import {
   canEditPersona,
   canSharePersona,
@@ -108,8 +109,9 @@ function sectionTpl(
   actions: TemplateResult | typeof nothing,
   body: TemplateResult,
   hint?: string,
+  ext?: true,
 ): TemplateResult {
-  return html`<section class="persona-section">
+  return html`<section class="persona-section" data-ext-section=${ext ? "" : nothing}>
     <div class="persona-section-head">
       <h3>${title}</h3>
       <div class="persona-section-actions">${actions}</div>
@@ -150,6 +152,13 @@ function removableRow(
 function askPersona(persona: PersonaView, prompt: string): Promise<void> {
   return md().busy(persona, () => sendToNewChat(persona.id, prompt), `Couldn't start a chat with ${persona.name}.`);
 }
+
+const extSectionKit: BotSectionKit = {
+  section: (title, actions, body, hint) => sectionTpl(title, actions, body, hint, true),
+  empty: emptyTpl,
+  rowAction,
+  askPersona,
+};
 
 function skillsSection(persona: PersonaDetail): TemplateResult {
   const actions = canEditPersona(persona.role)
@@ -696,6 +705,7 @@ export function showPersonaManage(deps: ManageDeps, persona: PersonaDetail, flas
             ${contextSecretsSection(`persona:${persona.id}`, draw)}
             ${canManageSlack ? personaSlackSection(persona.id, draw, (done, warning) => md().iconNotice(done, persona, warning)) : nothing}
             ${skillsSection(persona)} ${cronsSection(persona)}
+            ${botSections.map((section) => section(persona, extSectionKit))}
           </div>
         </div>
         ${

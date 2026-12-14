@@ -14,6 +14,7 @@ import type { Destination, ScopeId, TurnRequest } from "../types.ts";
 import type { Tenant } from "../tenants/context.ts";
 import type { SessionStore } from "../sessions/session-store.ts";
 import type { DeliveryStore } from "../delivery/delivery-store.ts";
+import type { ApiCtx } from "../api/routes/route.ts";
 
 export interface ExtensionSandboxError {
   category: string;
@@ -89,9 +90,18 @@ export interface TurnHooks {
   }): Promise<string | undefined>;
 }
 
+export interface PersonaHooks {
+  detail?(input: {
+    ctx: ApiCtx;
+    home: ScopeId;
+    viewer: NonNullable<ApiCtx["capability"]> | { actorId: string };
+  }): Promise<Record<string, unknown>>;
+}
+
 export interface QmExtension {
   name: string;
   turns?: TurnHooks;
+  personas?: PersonaHooks;
   validate?(env: NodeJS.ProcessEnv): void;
   sandboxBackends?: SandboxBackendExtension[];
   deployProviders?: DeployProviderExtension[];
@@ -162,4 +172,11 @@ export async function extensionContinuedThread(
     if (threadRef) return threadRef;
   }
   return undefined;
+}
+
+export async function extensionPersonaDetail(
+  input: Parameters<NonNullable<PersonaHooks["detail"]>>[0],
+): Promise<Record<string, unknown>> {
+  const parts = await Promise.all(registered.map((e) => e.personas?.detail?.(input) ?? {}));
+  return Object.assign({}, ...parts);
 }
